@@ -1,0 +1,56 @@
+name: ExamHelper
+options:
+  minimumXcodeGenVersion: "2.38.0"
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_IDENTITY: ""
+
+targets:
+  ExamHelper:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: ExamHelper
+        excludes:
+          - "Info.plist"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.amcc.examhelper.ios
+        PRODUCT_NAME: ExamHelper
+        INFOPLIST_FILE: ExamHelper/Info.plist
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_BITCODE: NO
+    dependencies:
+      - package: ZIPFoundation
+        product: ZIPFoundation
+      - sdk: libsqlite3.tbd
+      - sdk: Vision.framework
+      - sdk: AppIntents.framework
+
+packages:
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation.git
+    from: 0.9.19
+
+schemes:
+  ExamHelper:
+    build:
+      targets:
+        ExamHelper: all
+    run:
+      config: Debug
+    archive:
+      config: Release
