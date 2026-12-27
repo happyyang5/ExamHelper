@@ -826,6 +826,12 @@ static void eh_hid_key(EHHIDClientRef c, uint32_t usage, BOOL down) {
     CFRelease(ev);
 }
 
+/// 预热：仅创建一次 HID 派发客户端（实测首次创建耗时 5~8 秒），HUD 启动后在后台线程调用，点球时不再等
+void eh_sysshot_warmup(void) {
+    EHHIDClientRef c = eh_hid_dispatch_client();
+    eh_log(@"[sysshot] warmup client=%p", c);
+}
+
 int eh_trigger_system_screenshot(void) {
     struct utsname u;
     NSString *model = (uname(&u) == 0) ? [NSString stringWithUTF8String:u.machine] : @"?";

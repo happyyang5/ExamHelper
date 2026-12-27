@@ -25,4 +25,34 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         }
         return true
     }
+
+    /// 从「文件」App / 微信等外部入口「用其他应用打开」xlsx / csv 时走这里
+    func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        guard ["xlsx", "xls", "csv", "tsv", "txt"].contains(ext) else {
+            AppPaths.prepare()
+            eh_log_s("[app] open url 不是题库文件：\(url.lastPathComponent)")
+            return false
+        }
+        let name = url.lastPathComponent
+        eh_log_s("[app] 外部打开题库文件：\(name)")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ok = url.startAccessingSecurityScopedResource()
+            defer { if ok { url.stopAccessingSecurityScopedResource() } }
+            var msg = ""
+            do {
+                let r = try QuestionImporter.importFile(url)
+                let n = QuestionDb.shared.insertAll(r.questions)
+                msg = "读取「\(name)」：识别到 \(r.questions.count) 题，新增 \(n) 题"
+                if !r.note.isEmpty { msg += "（\(r.note)）" }
+            } catch {
+                msg = "导入失败（\(name)）：\(error.localizedDescription)"
+            }
+            let finalMsg = msg
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Notification.Name("EH.BankImported"), object: nil, userInfo: ["msg": finalMsg])
+            }
+        }
+        return true
+    }
 }

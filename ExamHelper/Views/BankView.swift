@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import UniformTypeIdentifiers
 
 struct BankView: View {
@@ -99,6 +100,11 @@ struct BankView: View {
                 }
             }
             .onAppear { reload() }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("EH.BankImported"))) { note in
+                alertMessage = (note.userInfo?["msg"] as? String) ?? "导入完成"
+                showAlert = true
+                reload()
+            }
             .onChange(of: keyword) { _ in reload() }
             .onChange(of: filterType) { _ in reload() }
             .fileImporter(isPresented: $showImporter,

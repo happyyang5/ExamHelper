@@ -27,6 +27,7 @@ void eh_write_heartbeat(void);
 UIImage * _Nullable eh_capture_screen_image(void);
 /// 尝试调用系统截屏（SBScreenShotter），成功返回 1
 int eh_trigger_system_screenshot(void);
+void eh_sysshot_warmup(void);
 /// 启动全局触摸监听：点中悬浮球时通过通知 EH.HUD.Tap 通知 HUDViewController
 void eh_start_touch_monitor(void);
 

@@ -23,6 +23,7 @@ final class HUDViewController: UIViewController {
     private var lastTick = CFAbsoluteTimeGetCurrent()
     private var tickCount = 0
     private let scanQueue = DispatchQueue(label: "com.amcc.examhelper.hud.scan")
+    private let tapQueue = DispatchQueue(label: "com.amcc.examhelper.hud.tap", qos: .userInitiated)
     private let dcimPath = "/var/mobile/Media/DCIM"
 
     override func viewDidLoad() {
@@ -52,6 +53,8 @@ final class HUDViewController: UIViewController {
         }
         RunLoop.main.add(timer, forMode: .common)
         scanTimer = timer
+        // 预热 HID 派发客户端：首次 IOHIDEventSystemClientCreate 实测要 5~8 秒，放后台提前建好，点球时秒发
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { eh_sysshot_warmup() }
         NotificationCenter.default.addObserver(self, selector: #selector(onHUDTap),
                                                name: NSNotification.Name("EH.HUD.Tap"), object: nil)
     }
@@ -83,10 +86,13 @@ final class HUDViewController: UIViewController {
         ball.isHidden = true
         panel.isHidden = true
         hideWork?.cancel()
-        let startTime = Date()
-        scanQueue.async { [weak self] in
+        // 独立队列：DCIM 扫描在 scanQueue 上，不能挡住点球触发的按键注入
+        tapQueue.async { [weak self] in
             guard let self = self else { return }
             let trig = eh_trigger_system_screenshot()
+            // 计时从“组合键派发完之后”开始：首次创建 HID 客户端可能耗时数秒，
+            // 2.1.5 首点失败就是因为 startTime 在派发前记、6 秒窗口在按键发出前就过期了
+            let startTime = Date()
             var found: (URL, Date, UIImage)? = nil
             if trig != 0 {
                 let deadline = Date().addingTimeInterval(6.0)
@@ -97,7 +103,7 @@ final class HUDViewController: UIViewController {
                         found = (r.0, r.1, img)
                         break
                     }
-                    Thread.sleep(forTimeInterval: 0.15)
+                    Thread.sleep(forTimeInterval: 0.12)
                 }
                 // 至少藏 1.2 秒再恢复悬浮球（系统截屏动画约 0.3~0.5 秒）
                 let elapsed = Date().timeIntervalSince(startTime)
@@ -225,22 +231,28 @@ final class HUDViewController: UIViewController {
         }
     }
 
+    /// 只看 DCIM 下一层目录（100APPLE 等），不再递归枚举全部文件 —— 相册大了以后旧写法每 0.9 秒扫一遍会卡住扫描队列
     private func findNewestScreenshot(after since: Date) -> (URL, Date)? {
         let fm = FileManager.default
-        guard let enumerator = fm.enumerator(atPath: dcimPath) else { return nil }
+        guard let subs = try? fm.contentsOfDirectory(atPath: dcimPath) else { return nil }
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey]
         var best: (URL, Date)? = nil
-        while let rel = enumerator.nextObject() as? String {
-            let lower = rel.lowercased()
-            if !(lower.hasSuffix(".png") || lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".heic")) {
-                continue
-            }
-            let full = (dcimPath as NSString).appendingPathComponent(rel)
-            let attrs = try? fm.attributesOfItem(atPath: full)
-            guard let m = attrs?[.modificationDate] as? Date, m > since else { continue }
-            if let b = best {
-                if m > b.1 { best = (URL(fileURLWithPath: full), m) }
-            } else {
-                best = (URL(fileURLWithPath: full), m)
+        for sub in subs where !sub.hasPrefix(".") {
+            let dir = (dcimPath as NSString).appendingPathComponent(sub)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue else { continue }
+            guard let items = try? fm.contentsOfDirectory(at: URL(fileURLWithPath: dir, isDirectory: true),
+                                                          includingPropertiesForKeys: Array(keys),
+                                                          options: [.skipsHiddenFiles]) else { continue }
+            for u in items {
+                let lower = u.lastPathComponent.lowercased()
+                if !(lower.hasSuffix(".png") || lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".heic")) { continue }
+                guard let v = try? u.resourceValues(forKeys: keys), let m = v.contentModificationDate, m > since else { continue }
+                if let b = best {
+                    if m > b.1 { best = (u, m) }
+                } else {
+                    best = (u, m)
+                }
             }
         }
         return best
