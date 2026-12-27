@@ -17,6 +17,11 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install XcodeGen + ldid
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+          HOMEBREW_NO_ANALYTICS: 1
         run: brew install xcodegen ldid-procursus
 
       - name: Generate Xcode project

@@ -660,10 +660,10 @@ static IOSurfaceRef eh_make_bgra_surface(size_t w, size_t h) {
         eh_log(@"[capture] CVPixelBufferGetIOSurface nil");
         return NULL;
     }
-    kern_return_t gr = IOSurfaceSetValue(ps, kIOSurfaceIsGlobal, kCFBooleanTrue);
-    eh_log(@"[capture] CVPixelBuffer surface id=%u %zux%zu bpr=%zu global_rc=0x%x",
+    IOSurfaceSetValue(ps, kIOSurfaceIsGlobal, kCFBooleanTrue); // 返回 void，设不上也不会炸，render server 能不能查到看真机日志
+    eh_log(@"[capture] CVPixelBuffer surface id=%u %zux%zu bpr=%zu",
            (unsigned)IOSurfaceGetID(ps), IOSurfaceGetWidth(ps), IOSurfaceGetHeight(ps),
-           IOSurfaceGetBytesPerRow(ps), (unsigned)gr);
+           IOSurfaceGetBytesPerRow(ps));
     return ps;
 }
 
