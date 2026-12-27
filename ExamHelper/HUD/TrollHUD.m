@@ -19,7 +19,7 @@
 #import <stdlib.h>
 #import <limits.h>
 #import <mach/mach.h>
-#import <IOSurface/IOSurface.h>
+#import <IOSurface/IOSurfaceRef.h>
 #import "EHInternal.h"
 
 extern char **environ;
