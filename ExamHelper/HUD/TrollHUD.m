@@ -21,6 +21,7 @@
 #import <mach/mach.h>
 #import <mach/task_info.h>
 #import <IOSurface/IOSurfaceRef.h>
+#import <CoreVideo/CoreVideo.h>
 #import "EHInternal.h"
 
 extern char **environ;
@@ -607,7 +608,6 @@ static UIImage *eh_image_from_surface(IOSurfaceRef surface) {
 
 typedef kern_return_t (*EHCARSRenderFn)(mach_port_t, CFStringRef, IOSurfaceRef, int);
 typedef IOSurfaceRef (*EHCARSCaptureFn)(mach_port_t, CFStringRef, int);
-typedef CFArrayRef (*EHCARSnapshotsFn)(mach_port_t, CFArrayRef, int);
 typedef mach_port_t (*EHCARSGetPortFn)(uint32_t);
 typedef mach_port_t (*EHCARSGetAnyPortFn)(void);
 
@@ -615,62 +615,94 @@ static BOOL gCARSInited = NO;
 static BOOL gCARSOK = NO;
 static EHCARSRenderFn gCARSRender = NULL;
 static EHCARSCaptureFn gCARSCapture = NULL;
-static EHCARSnapshotsFn gCARSSnapshots = NULL;
 static mach_port_t gCARSPort = 0;
 static IOSurfaceRef gCARSSurface = NULL;
+static CVPixelBufferRef gCARSPixelBuffer = NULL;
 static NSString *gCARSDisplay = nil;
-static int gCARSMode = 0; // 1=RenderDisplay 2=CaptureDisplay 3=CreateSnapshots
+static int gCARSMode = 0; // 1=RenderDisplay 2=CaptureDisplay
+
+/// 造一块 BGRA 的 IOSurface。两条路：
+/// ① IOSurfaceCreate（需要 IOKit 白名单里有 IOSurfaceRootUserClient）
+/// ② CVPixelBufferCreate + kCVPixelBufferIOSurfacePropertiesKey（CoreVideo 内部建 surface，普通 App 权限即可）
+static IOSurfaceRef eh_make_bgra_surface(size_t w, size_t h) {
+    CFMutableDictionaryRef props = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                                                             &kCFTypeDictionaryKeyCallBacks,
+                                                             &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(props, kIOSurfaceWidth, (__bridge CFNumberRef)@(w));
+    CFDictionarySetValue(props, kIOSurfaceHeight, (__bridge CFNumberRef)@(h));
+    CFDictionarySetValue(props, kIOSurfacePixelFormat, (__bridge CFNumberRef)@(0x42475241)); // 'BGRA'
+    CFDictionarySetValue(props, kIOSurfaceBytesPerElement, (__bridge CFNumberRef)@(4));
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CFDictionarySetValue(props, kIOSurfaceIsGlobal, kCFBooleanTrue);
+#pragma clang diagnostic pop
+    IOSurfaceRef s = IOSurfaceCreate(props);
+    CFRelease(props);
+    if (s) {
+        eh_log(@"[capture] IOSurfaceCreate ok id=%u %zux%zu bpr=%zu",
+               (unsigned)IOSurfaceGetID(s), w, h, IOSurfaceGetBytesPerRow(s));
+        return s;
+    }
+    eh_log(@"[capture] IOSurfaceCreate nil，改走 CVPixelBufferCreate");
+    NSDictionary *attrs = @{
+        (__bridge NSString *)kCVPixelBufferWidthKey: @(w),
+        (__bridge NSString *)kCVPixelBufferHeightKey: @(h),
+        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+    };
+    CVReturn cvr = CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA,
+                                       (__bridge CFDictionaryRef)attrs, &gCARSPixelBuffer);
+    if (cvr != kCVReturnSuccess || !gCARSPixelBuffer) {
+        eh_log(@"[capture] CVPixelBufferCreate failed cvr=%d", (int)cvr);
+        return NULL;
+    }
+    IOSurfaceRef ps = CVPixelBufferGetIOSurface(gCARSPixelBuffer);
+    if (!ps) {
+        eh_log(@"[capture] CVPixelBufferGetIOSurface nil");
+        return NULL;
+    }
+    kern_return_t gr = IOSurfaceSetValue(ps, kIOSurfaceIsGlobal, kCFBooleanTrue);
+    eh_log(@"[capture] CVPixelBuffer surface id=%u %zux%zu bpr=%zu global_rc=0x%x",
+           (unsigned)IOSurfaceGetID(ps), IOSurfaceGetWidth(ps), IOSurfaceGetHeight(ps),
+           IOSurfaceGetBytesPerRow(ps), (unsigned)gr);
+    return ps;
+}
 
 static void eh_cars_init(void) {
     if (gCARSInited) return;
     gCARSInited = YES;
     gCARSRender = (EHCARSRenderFn)eh_find_symbol("CARenderServerRenderDisplay", kEHQuartzCorePaths, 3);
     gCARSCapture = (EHCARSCaptureFn)eh_find_symbol("CARenderServerCaptureDisplay", kEHQuartzCorePaths, 3);
-    gCARSSnapshots = (EHCARSnapshotsFn)eh_find_symbol("CARenderServerCreateSnapshots", kEHQuartzCorePaths, 3);
     EHCARSGetPortFn getPort = (EHCARSGetPortFn)eh_find_symbol("CARenderServerGetServerPort", kEHQuartzCorePaths, 3);
     EHCARSGetAnyPortFn getAny = (EHCARSGetAnyPortFn)eh_find_symbol("CARenderServerGetPort", kEHQuartzCorePaths, 3);
     if (getPort) gCARSPort = getPort(0);
     else if (getAny) gCARSPort = getAny();
-    eh_log(@"[capture] CARenderServer render=%d capture=%d snapshots=%d port=0x%x",
-           gCARSRender != NULL, gCARSCapture != NULL, gCARSSnapshots != NULL, (unsigned)gCARSPort);
-    if (!gCARSRender && !gCARSCapture && !gCARSSnapshots) return;
+    eh_log(@"[capture] CARenderServer render=%d capture=%d port=0x%x",
+           gCARSRender != NULL, gCARSCapture != NULL, (unsigned)gCARSPort);
+    if (!gCARSRender && !gCARSCapture) return;
     if (gCARSPort == 0) {
         eh_log(@"[capture] CARenderServer 拿不到 server port（缺 com.apple.CARenderServer 权限？）");
         return;
     }
+    // 注意：CARenderServerCreateSnapshots 之前按 (port, CFArray, int) 调，真机直接 SIGSEGV addr=0x1，
+    // 说明签名不对，已彻底弃用，不再调用。
 
     NSArray<NSString *> *candidates = @[@"LCD", @"CLCD", @"lcd"];
+    CGRect nb = [UIScreen mainScreen].nativeBounds;
+    size_t w = (size_t)nb.size.width, h = (size_t)nb.size.height;
+    if (w < 16 || h < 16) { w = 1170; h = 2532; }
     for (NSString *name in candidates) {
         CFStringRef cf = (__bridge CFStringRef)name;
-        if (gCARSRender) {
-            if (!gCARSSurface) {
-                CGRect nb = [UIScreen mainScreen].nativeBounds;
-                size_t w = (size_t)nb.size.width, h = (size_t)nb.size.height;
-                if (w < 16 || h < 16) { w = 1170; h = 2532; }
-                CFMutableDictionaryRef props = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
-                                                                         &kCFTypeDictionaryKeyCallBacks,
-                                                                         &kCFTypeDictionaryValueCallBacks);
-                CFDictionarySetValue(props, kIOSurfaceWidth, (__bridge CFNumberRef)@(w));
-                CFDictionarySetValue(props, kIOSurfaceHeight, (__bridge CFNumberRef)@(h));
-                CFDictionarySetValue(props, kIOSurfacePixelFormat, (__bridge CFNumberRef)@(0x42475241)); // 'BGRA'
-                CFDictionarySetValue(props, kIOSurfaceBytesPerElement, (__bridge CFNumberRef)@(4));
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                CFDictionarySetValue(props, kIOSurfaceIsGlobal, kCFBooleanTrue);
-#pragma clang diagnostic pop
-                gCARSSurface = IOSurfaceCreate(props);
-                CFRelease(props);
-                eh_log(@"[capture] CARenderServer surface=%@ %zux%zu", gCARSSurface ? @"ok" : @"nil", w, h);
-            }
-            if (gCARSSurface) {
-                kern_return_t kr = gCARSRender(gCARSPort, cf, gCARSSurface, 0);
-                eh_log(@"[capture] RenderDisplay('%s') kr=0x%x", name.UTF8String, (unsigned)kr);
-                if (kr == KERN_SUCCESS) {
-                    gCARSDisplay = name;
-                    gCARSMode = 1;
-                    gCARSOK = YES;
-                    return;
-                }
+        if (gCARSRender && !gCARSSurface) {
+            gCARSSurface = eh_make_bgra_surface(w, h);
+        }
+        if (gCARSRender && gCARSSurface) {
+            kern_return_t kr = gCARSRender(gCARSPort, cf, gCARSSurface, 0);
+            eh_log(@"[capture] RenderDisplay('%s') kr=0x%x", name.UTF8String, (unsigned)kr);
+            if (kr == KERN_SUCCESS) {
+                gCARSDisplay = name;
+                gCARSMode = 1;
+                gCARSOK = YES;
+                return;
             }
         }
         if (gCARSCapture) {
@@ -680,18 +712,6 @@ static void eh_cars_init(void) {
                 CFRelease(s);
                 gCARSDisplay = name;
                 gCARSMode = 2;
-                gCARSOK = YES;
-                return;
-            }
-        }
-        if (gCARSSnapshots) {
-            CFArrayRef arr = gCARSSnapshots(gCARSPort, (__bridge CFArrayRef)@[name], 0);
-            BOOL got = arr && CFArrayGetCount(arr) > 0;
-            eh_log(@"[capture] CreateSnapshots('%s') -> %@", name.UTF8String, got ? @"ok" : @"nil");
-            if (arr) CFRelease(arr);
-            if (got) {
-                gCARSDisplay = name;
-                gCARSMode = 3;
                 gCARSOK = YES;
                 return;
             }
@@ -720,19 +740,6 @@ static UIImage *eh_capture_carserver(void) {
         UIImage *img = eh_image_from_surface(s);
         CFRelease(s);
         if (img) eh_log(@"[capture] carserver(capture) ok %@", NSStringFromCGSize(img.size));
-        return img;
-    }
-    if (gCARSMode == 3 && gCARSSnapshots) {
-        CFArrayRef arr = gCARSSnapshots(gCARSPort, (__bridge CFArrayRef)@[gCARSDisplay], 0);
-        if (!arr || CFArrayGetCount(arr) == 0) {
-            if (arr) CFRelease(arr);
-            return nil;
-        }
-        IOSurfaceRef s = (IOSurfaceRef)CFRetain(CFArrayGetValueAtIndex(arr, 0));
-        CFRelease(arr);
-        UIImage *img = eh_image_from_surface(s);
-        CFRelease(s);
-        if (img) eh_log(@"[capture] carserver(snapshots) ok %@", NSStringFromCGSize(img.size));
         return img;
     }
     return nil;

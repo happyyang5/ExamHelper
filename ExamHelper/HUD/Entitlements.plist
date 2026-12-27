@@ -16,6 +16,30 @@
     <true/>
     <key>com.apple.iokit.IOSurfaceFamily</key>
     <true/>
+    <key>com.apple.security.iokit-user-client-class</key>
+    <array>
+        <string>IOSurfaceRootUserClient</string>
+        <string>IOSurfaceAcceleratorClient</string>
+        <string>IOMobileFramebufferUserClient</string>
+        <string>IOHIDLibUserClient</string>
+        <string>IOHIDEventServiceFastPathUserClient</string>
+        <string>RootDomainUserClient</string>
+        <string>AppleSPUHIDUserClient</string>
+        <string>AppleSPUHIDDeviceUserClient</string>
+        <string>AppleSPUHIDDriverUserClient</string>
+        <string>AGXDeviceUserClient</string>
+        <string>AGXDevice</string>
+        <string>AGXSharedUserClient</string>
+        <string>AGXCommandQueue</string>
+        <string>IOAccelContext</string>
+        <string>IOAccelContext2</string>
+        <string>IOAccelDevice</string>
+        <string>IOAccelDevice2</string>
+        <string>IOAccelSharedUserClient</string>
+        <string>IOAccelSharedUserClient2</string>
+        <string>IOAccelSubmitter2</string>
+        <string>IOReportUserClient</string>
+    </array>
     <key>com.apple.backboard.client</key>
     <true/>
     <key>com.apple.private.allow-background-haptics</key>
