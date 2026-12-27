@@ -175,19 +175,30 @@ static BOOL eh_pid_alive(pid_t pid) {
     return errno == EPERM;
 }
 
+static void eh_proc_arg1(pid_t pid, char *out, size_t outSize);
+
 int eh_is_hud_running(void) {
     pid_t pid = eh_pid_from_file();
     if (pid <= 0) return 0;
-    return eh_pid_alive(pid) ? 1 : 0;
+    if (!eh_pid_alive(pid)) return 0;
+    // 防 pid 复用：读得到 argv[1] 就必须是 "-hud"（读不到时按存活算）
+    char a1[64];
+    eh_proc_arg1(pid, a1, sizeof(a1));
+    if (a1[0] != 0 && strcmp(a1, "-hud") != 0) return 0;
+    return 1;
 }
 
-/// 守护进程是否在运行（它在的话，HUD 掉了由它负责拉起，主 App 不要重复拉起）
+/// 守护进程是否在运行（它在的话，HUD 掉了由它负责拉起；主 App 仍会在 5 秒没恢复时强制复位）
 int eh_is_watchdog_running(void) {
     NSString *s = [NSString stringWithContentsOfFile:kEHWatchPidPath encoding:NSUTF8StringEncoding error:nil];
     if (!s) return 0;
     pid_t pid = (pid_t)[s intValue];
     if (pid <= 0) return 0;
-    return eh_pid_alive(pid) ? 1 : 0;
+    if (!eh_pid_alive(pid)) return 0;
+    char a1[64];
+    eh_proc_arg1(pid, a1, sizeof(a1));
+    if (a1[0] != 0 && strcmp(a1, "-watch") != 0) return 0;
+    return 1;
 }
 
 /// 杀掉本 App 的所有 root 进程实例（-hud / 残留的 -exit），仅 root 调用有效

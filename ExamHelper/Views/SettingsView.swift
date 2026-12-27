@@ -22,6 +22,8 @@ struct SettingsView: View {
     @State private var hudMessage = ""
     @State private var hudLog = ""
     @State private var didAutoRestart = false
+    @State private var hudHealTries = 0
+    @State private var hudNotRunningSince: Date? = nil
     @State private var copied = false
     @State private var hudTickN = 0
     private let hudTick = Timer.publish(every: 1.2, on: .main, in: .common).autoconnect()
@@ -257,63 +259,72 @@ struct SettingsView: View {
         }
     }
 
+    /// 悬浮球状态刷新 + 自愈：
+    /// 旧逻辑只要「守护进程还活着」就永远显示“正在由守护进程拉起…”，守护进程卡死/僵住时界面就永久卡在这句话，
+    /// 开关也按不动（tickHUD 每 1.2 秒把开关状态改回 false）。现在改成：HUD 5 秒没起来就强制复位守护进程，最多 3 次。
     private func refreshHUD() {
         let running = eh_is_hud_running() != 0
-        hudEnabled = running
         hudLog = AppPaths.hudLogTail(16)
         guard AppPaths.isTrollMode else {
+            hudEnabled = false
             hudMessage = ""
             return
         }
         if running {
+            hudEnabled = true
             didAutoRestart = false
+            hudHealTries = 0
+            hudNotRunningSince = nil
             hudMessage = "悬浮球运行中（root HUD），iOS \(UIDevice.current.systemVersion)"
             return
         }
-        if AppPaths.hudIntent {
-            if eh_is_watchdog_running() != 0 {
-                // 守护进程还活着：HUD 掉了由它 1 秒内重新拉起，这里只等结果，不重复拉起
-                hudMessage = "悬浮球正在由守护进程拉起…"
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { refreshHUD() }
-                return
-            }
-            if !didAutoRestart {
-                if Date().timeIntervalSince(AppPaths.lastHudAttempt) < 6.0 {
-                    // 刚刚有启动流程在拉起了，稍后再看结果，避免并发重复拉起
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { refreshHUD() }
-                    return
-                }
-                didAutoRestart = true
-                AppPaths.lastHudAttempt = Date()
-                hudMessage = "悬浮球未在运行，正在自动重启…"
-                eh_log_s("[app] 设置页发现 HUD 不在运行，自动重启")
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let rc = eh_set_hud_enabled(1)
-                    eh_log_s("[app] 设置页自动重启 HUD rc=\(rc)")
-                    DispatchQueue.main.async {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { refreshHUD() }
-                    }
-                }
-                return
-            }
-            hudMessage = "悬浮球未在运行（已尝试自动重启，见下方日志）"
-        } else {
+        hudEnabled = false
+        guard AppPaths.hudIntent else {
+            hudNotRunningSince = nil
+            hudHealTries = 0
             hudMessage = "未开启"
+            return
         }
+        let now = Date()
+        if hudNotRunningSince == nil { hudNotRunningSince = now }
+        let waited = now.timeIntervalSince(hudNotRunningSince ?? now)
+        if waited < 5.0 {
+            hudMessage = "悬浮球未在运行，正在拉起…"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { refreshHUD() }
+            return
+        }
+        if hudHealTries < 3 {
+            hudHealTries += 1
+            hudNotRunningSince = now
+            let who = eh_is_watchdog_running() != 0 ? "守护进程在但 HUD 没起来" : "守护进程也不在"
+            eh_log_s("[app] 悬浮球 \(Int(waited))s 未恢复（\(who)），强制复位拉起（第 \(hudHealTries)/3 次）")
+            hudMessage = "悬浮球未恢复（\(who)），正在强制重启（第 \(hudHealTries)/3 次）…"
+            AppPaths.lastHudAttempt = Date()
+            DispatchQueue.global(qos: .userInitiated).async {
+                let rc = eh_set_hud_enabled(1)
+                eh_log_s("[app] 强制复位 rc=\(rc)")
+                DispatchQueue.main.async {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { refreshHUD() }
+                }
+            }
+            return
+        }
+        hudMessage = "悬浮球没起来（已重试 3 次）。把开关关掉再打开，或看下方日志 / hud.log"
     }
 
     private func setHUD(_ on: Bool) {
         if on {
-            hudEnabled = true
             AppPaths.hudIntent = true
             AppPaths.lastHudAttempt = Date()
+            hudHealTries = 0
+            hudNotRunningSince = nil
+            hudEnabled = true
             hudMessage = "正在启动悬浮球…"
-            didAutoRestart = false
-            if eh_is_watchdog_running() != 0 {
-                // 守护进程已经在跑，不必重启一遍
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { refreshHUD() }
+            if eh_is_hud_running() != 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { refreshHUD() }
                 return
             }
+            // 直接走一次完整复位：-exit 清掉可能卡死的旧守护/HUD → 重新 spawn -watch
             DispatchQueue.global(qos: .userInitiated).async {
                 let rc = eh_set_hud_enabled(1)
                 DispatchQueue.main.async {
@@ -322,7 +333,6 @@ struct SettingsView: View {
                         hudEnabled = false
                         AppPaths.hudIntent = false
                     } else {
-                        hudMessage = "正在启动悬浮球…"
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { refreshHUD() }
                     }
                 }
@@ -330,6 +340,8 @@ struct SettingsView: View {
         } else {
             AppPaths.hudIntent = false
             hudEnabled = false
+            hudNotRunningSince = nil
+            hudHealTries = 0
             hudMessage = "正在关闭…"
             DispatchQueue.global(qos: .userInitiated).async {
                 _ = eh_set_hud_enabled(0)
