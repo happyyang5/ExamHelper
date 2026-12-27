@@ -14,4 +14,7 @@ void eh_fix_data_ownership(void);
 /// 启动静音音频保活（防止 HUD 进程被系统挂起/回收）
 void eh_start_keepalive(void);
 
+/// 当前进程物理内存占用（MB），剖析用
+double eh_footprint_mb(void);
+
 #endif

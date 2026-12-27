@@ -19,6 +19,7 @@
 #import <stdlib.h>
 #import <limits.h>
 #import <mach/mach.h>
+#import <mach/task_info.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import "EHInternal.h"
 
@@ -42,6 +43,8 @@ static NSString * const kEHPidPath = @"/var/mobile/Library/Caches/com.amcc.examh
 static NSString * const kEHLogPath = @"/var/mobile/Library/Caches/com.amcc.examhelper.ios/hud.log";
 static NSString * const kEHBeatPath = @"/var/mobile/Library/Caches/com.amcc.examhelper.ios/hud.beat";
 static NSString * const kEHWatchPidPath = @"/var/mobile/Library/Caches/com.amcc.examhelper.ios/hud.watch.pid";
+
+static void eh_harden_process(const char *who);
 
 // MARK: - 诊断日志
 
@@ -358,6 +361,7 @@ void eh_run_watchdog(void) {
         chown(kEHWatchPidPath.UTF8String, 501, 501);
         chmod(kEHWatchPidPath.UTF8String, 0644);
         eh_log(@"===== watchdog start pid=%d uid=%d =====", (int)getpid(), (int)getuid());
+        eh_harden_process("watchdog");
 
         // 清理旧实例：只允许一个守护进程 + 一个 HUD
         int oldWatch = eh_kill_root_instances_with_arg("-watch");
@@ -467,6 +471,49 @@ int eh_set_hud_enabled(int enabled) {
 
 extern void eh_start_touch_monitor(void);
 
+// MARK: - 进程加固（照 TrollSpeed 的做法：memorystatus_control 绕过 jetsam / 冻结）
+
+typedef struct { int32_t priority; uint64_t user_data; } eh_msp_props_t;
+
+/// 当前进程物理内存占用（MB），用于观察 HUD 是否在被内存压力追着打
+double eh_footprint_mb(void) {
+    struct task_vm_info info;
+    mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &cnt);
+    if (kr != KERN_SUCCESS) return -1.0;
+    return (double)info.phys_footprint / (1024.0 * 1024.0);
+}
+
+/// 把自己设为 jetsam 关键进程：CRITICAL 优先级、水位拉满、不托管、不可冻结、不计脏页。
+/// 权限来自 entitlements 的 com.apple.private.kernel.jetsam / memorystatus。
+/// 每一步都单独记 rc，哪一步没被内核接受一眼能看出来。
+static void eh_harden_process(const char *who) {
+    pid_t me = getpid();
+    eh_msp_props_t props = { 19, 0 }; // JETSAM_PRIORITY_CRITICAL = 19
+    errno = 0;
+    int r1 = memorystatus_control(2, me, 0, &props, sizeof(props));          // SET_PRIORITY_PROPERTIES
+    int e1 = errno;
+    errno = 0;
+    int r2 = memorystatus_control(5, me, (uint32_t)-1, NULL, 0);             // SET_JETSAM_HIGH_WATER_MARK(-1)
+    int e2 = errno;
+    errno = 0;
+    int r3 = memorystatus_control(6, me, 0, NULL, 0);                        // SET_JETSAM_TASK_LIMIT(0)
+    int e3 = errno;
+    errno = 0;
+    int r4 = memorystatus_control(16, me, 0, NULL, 0);                       // SET_PROCESS_IS_MANAGED(0)
+    int e4 = errno;
+    errno = 0;
+    int r5 = memorystatus_control(18, me, 0, NULL, 0);                       // SET_PROCESS_IS_FREEZABLE(0)
+    int e5 = errno;
+    errno = 0;
+    int (*track_dirty)(pid_t, uint64_t) = (int (*)(pid_t, uint64_t))dlsym(RTLD_DEFAULT, "proc_track_dirty");
+    int r6 = track_dirty ? track_dirty(me, 0) : -999;
+    int e6 = errno;
+    setpriority(PRIO_PROCESS, 0, -20);
+    eh_log(@"harden[%s] pid=%d prio=%d/%d hwm=%d/%d limit=%d/%d managed=%d/%d freezable=%d/%d dirty=%d/%d footprint=%.1fMB",
+           who, (int)me, r1, e1, r2, e2, r3, e3, r4, e4, r5, e5, r6, e6, eh_footprint_mb());
+}
+
 // MARK: - 截屏
 
 static void *eh_find_symbol(const char *name, const char * const *paths, int pathCount) {
@@ -491,6 +538,8 @@ static const char * const kEHQuartzCorePaths[] = {
     "/System/Library/PrivateFrameworks/QuartzCore.framework/QuartzCore",
     "/System/Library/PrivateFrameworks/CoreAnimation.framework/CoreAnimation",
 };
+
+// MARK: - 截屏 (symbol lookup)
 
 // ---- IOSurface -> UIImage ----
 
@@ -823,9 +872,10 @@ void eh_run_hud_main(int argc, char *argv[]) {
         eh_write_heartbeat();
         eh_log(@"pid file written=%d path=%@", wrotePid, kEHPidPath);
 
-        setpriority(PRIO_PROCESS, 0, -20);
-        int mrc = memorystatus_control(5, getpid(), 18, NULL, 0);
-        eh_log(@"memorystatus rc=%d", mrc);
+        // 旧的写法 memorystatus_control(5, pid, 18) 是把水位标成 18MB（非致命上限），
+        // 进程起步就十几 MB，等于自己把自己架在内存压力线上，这才是反复 didReceiveMemoryWarning 的来源。
+        // 现在改由 eh_harden_process 统一设置：水位 -1、CRITICAL、不可冻结。
+        eh_harden_process("hud");
 
         dlopen("/System/Library/PrivateFrameworks/GraphicsServices.framework/GraphicsServices", RTLD_LAZY);
         dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_LAZY);
@@ -874,8 +924,17 @@ void eh_run_hud_main(int argc, char *argv[]) {
         static int bootToken = 0;
         int nrc = notify_register_dispatch("SBSpringBoardDidLaunchNotification", &bootToken, dispatch_get_main_queue(), ^(int token) {
             notify_cancel(token);
-            eh_log(@"SpringBoard did launch -> exiting HUD");
+            // SpringBoard 重启/解锁后旧 HUD 的窗口宿主关系失效，别等 watchdog 发现，自己重生一个。
+            // 只有 watchdog 还在（说明用户确实把悬浮球开着）才重生；用户关掉的话就干净退出。
+            BOOL keep = eh_is_watchdog_running() != 0;
+            eh_log(@"SpringBoard did launch -> 清理自身 pid 并重生(keep=%d)", keep);
             unlink([kEHPidPath UTF8String]);
+            if (keep) {
+                pid_t np = 0;
+                int rc = eh_spawn_self(@"-hud", YES, &np);
+                eh_log(@"SpringBoard 重生 spawn -hud rc=%d pid=%d", rc, (int)np);
+            }
+            usleep(250 * 1000);
             exit(0);
         });
         eh_log(@"notify register rc=%d", nrc);

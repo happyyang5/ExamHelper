@@ -45,6 +45,9 @@ final class HUDViewController: UIViewController {
             if self.tickCount % 4 == 0 {
                 eh_fix_data_ownership()
             }
+            if self.tickCount % 20 == 0 {
+                eh_log_s(String(format: "[hud] 存活 footprint=%.1fMB", eh_footprint_mb()))
+            }
             self.scanForScreenshot()
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -60,7 +63,9 @@ final class HUDViewController: UIViewController {
 
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
-        eh_log_s("[hud] didReceiveMemoryWarning")
+        eh_log_s(String(format: "[hud] didReceiveMemoryWarning footprint=%.1fMB", eh_footprint_mb()))
+        // 能扔的缓存先扔掉（OCR / AI 请求的 URL 缓存），别等系统来收
+        URLCache.shared.removeAllCachedResponses()
     }
 
     @objc private func onHUDTap() {
