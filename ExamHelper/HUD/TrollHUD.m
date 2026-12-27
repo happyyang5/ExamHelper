@@ -569,7 +569,7 @@ static const char * const kEHQuartzCorePaths[] = {
 
 // ---- IOSurface -> UIImage ----
 
-static UIImage *eh_image_from_surface(IOSurfaceRef surface) {
+static UIImage * __attribute__((unused)) eh_image_from_surface(IOSurfaceRef surface) {
     if (!surface) return nil;
     static CGImageRef (*cgFn)(void *) = NULL;
     static BOOL triedCG = NO;
@@ -629,242 +629,32 @@ static UIImage *eh_image_from_surface(IOSurfaceRef surface) {
     }
 }
 
-// ---- 1) CARenderServer：让合成器把整屏渲染进我们自己的 IOSurface，不受进程前后台状态限制 ----
+// ---- 1) CARenderServerCaptureDisplay：直连合成器抓整屏（参考 witchan/ios-mcp 守护进程实现） ----
+// 真机实测（2.1.3 日志）：RenderDisplay 4 参/5 参、port 0/serverPort、LCD/CLCD/lcd 全部 kr=0 但 surface 全黑，
+// CopyDisplayList 也拿不到显示名 —— iOS 16.5.1 上非 SpringBoard 进程走 RenderDisplay 就是出黑图，整段删掉。
+// 剩下没试过的是 CARenderServerCaptureDisplay(0, "LCD", NULL)：直接返回 CGImageRef（不用自己造 surface），
+// 参数 (serverPort=0, 显示名, options=NULL)；ios-mcp 守护进程靠它截屏，这里照做并自检像素是不是黑的。
 
-// 真机上按 4 个参数调 RenderDisplay('CLCD') 虽返回 0 但 surface 全黑，而老实现（k06a/UIView-FastScreenshot、
-// RecordMyScreen）都是 5 个参数：RenderDisplay(0, "LCD", surface, 0, 0)。ARM64 下多传一个 0 无副作用，
-// 所以统一按 5 参调用，并对 (port=serverPort / 0) × 显示名 逐一探测，谁真写出像素用谁。
-typedef kern_return_t (*EHCARSRenderFn)(mach_port_t, CFStringRef, IOSurfaceRef, int, int);
-typedef IOSurfaceRef (*EHCARSCaptureFn)(mach_port_t, CFStringRef, int);
-typedef mach_port_t (*EHCARSGetPortFn)(uint32_t);
-typedef mach_port_t (*EHCARSGetAnyPortFn)(void);
-typedef CFArrayRef (*EHCARSCopyDisplayListFn)(void);
+typedef CGImageRef (*EHCARSCaptureDisplayFn)(mach_port_t, CFStringRef, CFDictionaryRef);
 
-static BOOL gCARSInited = NO;
-static BOOL gCARSOK = NO;
-static EHCARSRenderFn gCARSRender = NULL;
-static EHCARSCaptureFn gCARSCapture = NULL;
-static mach_port_t gCARSPort = 0;
-static mach_port_t gCARSActivePort = 0;
-static IOSurfaceRef gCARSSurface = NULL;
-static CVPixelBufferRef gCARSPixelBuffer = NULL;
-static NSString *gCARSDisplay = nil;
-static int gCARSMode = 0; // 1=RenderDisplay 2=CaptureDisplay
-
-/// 造一块 BGRA 的 IOSurface。两条路：
-/// ① IOSurfaceCreate（需要 IOKit 白名单里有 IOSurfaceRootUserClient）
-/// ② CVPixelBufferCreate + kCVPixelBufferIOSurfacePropertiesKey（CoreVideo 内部建 surface，普通 App 权限即可）
-static IOSurfaceRef eh_make_bgra_surface(size_t w, size_t h) {
-    CFMutableDictionaryRef props = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
-                                                             &kCFTypeDictionaryKeyCallBacks,
-                                                             &kCFTypeDictionaryValueCallBacks);
-    CFDictionarySetValue(props, kIOSurfaceWidth, (__bridge CFNumberRef)@(w));
-    CFDictionarySetValue(props, kIOSurfaceHeight, (__bridge CFNumberRef)@(h));
-    CFDictionarySetValue(props, kIOSurfacePixelFormat, (__bridge CFNumberRef)@(0x42475241)); // 'BGRA'
-    CFDictionarySetValue(props, kIOSurfaceBytesPerElement, (__bridge CFNumberRef)@(4));
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    CFDictionarySetValue(props, kIOSurfaceIsGlobal, kCFBooleanTrue);
-#pragma clang diagnostic pop
-    IOSurfaceRef s = IOSurfaceCreate(props);
-    CFRelease(props);
-    if (s) {
-        eh_log(@"[capture] IOSurfaceCreate ok id=%u %zux%zu bpr=%zu",
-               (unsigned)IOSurfaceGetID(s), w, h, IOSurfaceGetBytesPerRow(s));
-        return s;
+/// 抽 32x32 个点统计 UIImage 里“非黑像素”个数（r+g+b>24），用来判断截出来的图是不是黑的
+static int eh_image_nonblack(UIImage *img) {
+    if (!img || !img.CGImage) return 0;
+    unsigned char buf[32 * 32 * 4];
+    memset(buf, 0, sizeof(buf));
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(buf, 32, 32, 8, 32 * 4, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return 0;
+    CGContextDrawImage(ctx, CGRectMake(0, 0, 32, 32), img.CGImage);
+    CGContextRelease(ctx);
+    int nb = 0;
+    for (int i = 0; i < 32 * 32; i++) {
+        int r = buf[i * 4], g = buf[i * 4 + 1], b = buf[i * 4 + 2];
+        if (r + g + b > 24) nb++;
     }
-    eh_log(@"[capture] IOSurfaceCreate nil，改走 CVPixelBufferCreate");
-    NSDictionary *attrs = @{
-        (__bridge NSString *)kCVPixelBufferWidthKey: @(w),
-        (__bridge NSString *)kCVPixelBufferHeightKey: @(h),
-        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
-    };
-    CVReturn cvr = CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA,
-                                       (__bridge CFDictionaryRef)attrs, &gCARSPixelBuffer);
-    if (cvr != kCVReturnSuccess || !gCARSPixelBuffer) {
-        eh_log(@"[capture] CVPixelBufferCreate failed cvr=%d", (int)cvr);
-        return NULL;
-    }
-    IOSurfaceRef ps = CVPixelBufferGetIOSurface(gCARSPixelBuffer);
-    if (!ps) {
-        eh_log(@"[capture] CVPixelBufferGetIOSurface nil");
-        return NULL;
-    }
-    IOSurfaceSetValue(ps, kIOSurfaceIsGlobal, kCFBooleanTrue); // 返回 void，设不上也不会炸，render server 能不能查到看真机日志
-    eh_log(@"[capture] CVPixelBuffer surface id=%u %zux%zu bpr=%zu",
-           (unsigned)IOSurfaceGetID(ps), IOSurfaceGetWidth(ps), IOSurfaceGetHeight(ps),
-           IOSurfaceGetBytesPerRow(ps));
-    return ps;
-}
-
-/// 抽 16x16 个点统计“非黑像素”个数（r+g+b>24），用来判断 surface 里到底有没有画面
-static int eh_surface_nonblack(IOSurfaceRef s) {
-    if (!s) return 0;
-    int nonblack = 0;
-    if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) != 0) return 0;
-    size_t w = IOSurfaceGetWidth(s), h = IOSurfaceGetHeight(s), bpr = IOSurfaceGetBytesPerRow(s);
-    const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(s);
-    if (base && w > 8 && h > 8 && bpr >= w * 4) {
-        for (int gy = 0; gy < 16; gy++) {
-            for (int gx = 0; gx < 16; gx++) {
-                size_t x = (size_t)(((double)gx + 0.5) * (double)w / 16.0);
-                size_t y = (size_t)(((double)gy + 0.5) * (double)h / 16.0);
-                const uint8_t *p = base + y * bpr + x * 4;
-                if ((int)p[0] + (int)p[1] + (int)p[2] > 24) nonblack++;
-            }
-        }
-    }
-    IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
-    return nonblack;
-}
-
-/// 等 surface 出现像素（写进 surface 可能是异步/下一帧才落地）。
-/// 返回耗时毫秒；超时仍全黑返回 -1。
-static int eh_wait_surface_content(IOSurfaceRef s, int maxMs) {
-    int waited = 0;
-    while (waited <= maxMs) {
-        int nb = eh_surface_nonblack(s);
-        if (nb >= 4) return waited;
-        usleep(10 * 1000);
-        waited += 10;
-    }
-    return -1;
-}
-
-static void eh_cars_init(void) {
-    if (gCARSInited) return;
-    gCARSInited = YES;
-    gCARSRender = (EHCARSRenderFn)eh_find_symbol("CARenderServerRenderDisplay", kEHQuartzCorePaths, 3);
-    gCARSCapture = (EHCARSCaptureFn)eh_find_symbol("CARenderServerCaptureDisplay", kEHQuartzCorePaths, 3);
-    EHCARSGetPortFn getPort = (EHCARSGetPortFn)eh_find_symbol("CARenderServerGetServerPort", kEHQuartzCorePaths, 3);
-    EHCARSGetAnyPortFn getAny = (EHCARSGetAnyPortFn)eh_find_symbol("CARenderServerGetPort", kEHQuartzCorePaths, 3);
-    EHCARSCopyDisplayListFn copyList = (EHCARSCopyDisplayListFn)eh_find_symbol("CARenderServerCopyDisplayList", kEHQuartzCorePaths, 3);
-    if (getPort) gCARSPort = getPort(0);
-    else if (getAny) gCARSPort = getAny();
-    eh_log(@"[capture] CARenderServer render=%d capture=%d port=0x%x list=%d",
-           gCARSRender != NULL, gCARSCapture != NULL, (unsigned)gCARSPort, copyList != NULL);
-    if (!gCARSRender && !gCARSCapture) return;
-
-    NSMutableArray<NSString *> *names = [NSMutableArray array];
-    if (copyList) {
-        @try {
-            CFArrayRef arr = copyList();
-            if (arr) {
-                NSMutableArray<NSString *> *got = [NSMutableArray array];
-                CFIndex cnt = CFArrayGetCount(arr);
-                for (CFIndex i = 0; i < cnt && i < 8; i++) {
-                    const void *v = CFArrayGetValueAtIndex(arr, i);
-                    if (v && CFGetTypeID(v) == CFStringGetTypeID()) {
-                        [got addObject:[NSString stringWithFormat:@"%@", (__bridge NSString *)v]];
-                    }
-                }
-                CFRelease(arr);
-                eh_log(@"[capture] displayList=%@", got);
-                [names addObjectsFromArray:got];
-            }
-        } @catch (NSException *e) {
-            eh_log(@"[capture] displayList exception: %@", e.reason);
-        }
-    }
-    for (NSString *n in @[@"LCD", @"CLCD", @"lcd"]) {
-        if (![names containsObject:n]) [names addObject:n];
-    }
-
-    CGRect nb = [UIScreen mainScreen].nativeBounds;
-    size_t w = (size_t)nb.size.width, h = (size_t)nb.size.height;
-    if (w < 16 || h < 16) { w = 1170; h = 2532; }
-
-    if (gCARSRender) {
-        if (!gCARSSurface) gCARSSurface = eh_make_bgra_surface(w, h);
-        if (gCARSSurface) {
-            mach_port_t ports[2] = { gCARSPort, 0 };
-            for (int pi = 0; pi < 2; pi++) {
-                for (NSString *name in names) {
-                    kern_return_t kr = gCARSRender(ports[pi], (__bridge CFStringRef)name, gCARSSurface, 0, 0);
-                    int waited = -1;
-                    if (kr == KERN_SUCCESS) {
-                        waited = eh_wait_surface_content(gCARSSurface, 250);
-                    }
-                    eh_log(@"[capture] RenderDisplay port=0x%x '%s' kr=0x%x content=%d",
-                           (unsigned)ports[pi], name.UTF8String, (unsigned)kr, waited);
-                    if (waited >= 0) {
-                        eh_log(@"[capture] RenderDisplay 命中：port=0x%x display='%s'，像素在 %dms 后出现",
-                               (unsigned)ports[pi], name.UTF8String, waited);
-                        gCARSActivePort = ports[pi];
-                        gCARSDisplay = [name copy];
-                        gCARSMode = 1;
-                        gCARSOK = YES;
-                        return;
-                    }
-                }
-            }
-        }
-    }
-    if (gCARSCapture && gCARSPort != 0) {
-        for (NSString *name in names) {
-            IOSurfaceRef s = gCARSCapture(gCARSPort, (__bridge CFStringRef)name, 0);
-            int nb = s ? eh_surface_nonblack(s) : 0;
-            eh_log(@"[capture] CaptureDisplay('%s') -> %@ nonblack=%d", name.UTF8String, s ? @"surface" : @"nil", nb);
-            if (s) {
-                if (nb >= 4) {
-                    CFRelease(s);
-                    gCARSActivePort = gCARSPort;
-                    gCARSDisplay = [name copy];
-                    gCARSMode = 2;
-                    gCARSOK = YES;
-                    return;
-                }
-                CFRelease(s);
-            }
-        }
-    }
-    eh_log(@"[capture] CARenderServer 探测全部失败");
-}
-
-/// 诊断：抽 32x32 个点看抓到的 surface 到底是不是黑的（mean/min/max/nonblack），
-/// 同时把首帧另存一份 JPEG 到共享目录，方便在「文件」App 里直接看画面。
-static void eh_diag_surface(IOSurfaceRef s, const char *tag) {
-    if (!s) return;
-    @try {
-        if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) != 0) {
-            eh_log(@"[diag] %s lock failed", tag);
-            return;
-        }
-        size_t w = IOSurfaceGetWidth(s), h = IOSurfaceGetHeight(s), bpr = IOSurfaceGetBytesPerRow(s);
-        const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(s);
-        if (base && w > 8 && h > 8 && bpr >= w * 4) {
-            unsigned long long sum = 0, nonblack = 0, n = 0;
-            int mn = 255, mx = 0;
-            uint32_t centerPx = 0;
-            int cr = 0, cg = 0, cb = 0, ca = 0;
-            for (int gy = 0; gy < 32; gy++) {
-                for (int gx = 0; gx < 32; gx++) {
-                    size_t x = (size_t)(((double)gx + 0.5) * (double)w / 32.0);
-                    size_t y = (size_t)(((double)gy + 0.5) * (double)h / 32.0);
-                    const uint8_t *p = base + y * bpr + x * 4;
-                    int b = p[0], g = p[1], r = p[2], a = p[3];
-                    int lum = (r * 30 + g * 59 + b * 11) / 100;
-                    sum += (unsigned long long)lum;
-                    if (lum < mn) mn = lum;
-                    if (lum > mx) mx = lum;
-                    if (r + g + b > 24) nonblack++;
-                    n++;
-                    if (gx == 16 && gy == 16) {
-                        cr = r; cg = g; cb = b; ca = a;
-                        memcpy(&centerPx, p, 4);
-                    }
-                }
-            }
-            eh_log(@"[diag] surface(%s) %zux%zu bpr=%zu lum mean=%.1f min=%d max=%d nonblack=%llu/%llu center rgba=%d,%d,%d,%d raw=0x%08x",
-                   tag, w, h, bpr, n ? (double)sum / (double)n : 0.0, mn, mx, nonblack, n,
-                   cr, cg, cb, ca, centerPx);
-        } else {
-            eh_log(@"[diag] %s bad geometry %zux%zu bpr=%zu base=%d", tag, w, h, bpr, base != NULL);
-        }
-        IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
-    } @catch (NSException *e) {
-        eh_log(@"[diag] surface stats exception: %@", e.reason);
-    }
+    return nb;
 }
 
 static void eh_diag_save_capture(UIImage *img) {
@@ -888,40 +678,42 @@ static void eh_diag_save_capture(UIImage *img) {
     }
 }
 
-static UIImage *eh_capture_carserver(void) {
-    eh_cars_init();
-    if (!gCARSOK || !gCARSDisplay) return nil;
-    CFStringRef cf = (__bridge CFStringRef)gCARSDisplay;
-    if (gCARSMode == 1 && gCARSRender && gCARSSurface) {
-        kern_return_t kr = gCARSRender(gCARSActivePort, cf, gCARSSurface, 0, 0);
-        if (kr != KERN_SUCCESS) {
-            eh_log(@"[capture] RenderDisplay failed kr=0x%x", (unsigned)kr);
-            return nil;
-        }
-        int waited = eh_wait_surface_content(gCARSSurface, 300);
-        if (waited < 0) {
-            // 返回 0 但 surface 仍全黑：当失败处理，别再拿黑图去 OCR 浪费一次 AI 调用
-            eh_log(@"[capture] RenderDisplay 返回成功但 300ms 内 surface 仍全黑，判定抓屏失败");
-            return nil;
-        }
-        eh_log(@"[capture] surface 有内容，等待 %dms", waited);
-        eh_diag_surface(gCARSSurface, gCARSDisplay.UTF8String);
-        UIImage *img = eh_image_from_surface(gCARSSurface);
-        if (img) {
-            eh_log(@"[capture] carserver ok %@", NSStringFromCGSize(img.size));
-            eh_diag_save_capture(img);
-        }
-        return img;
+static UIImage *eh_capture_capture_display(void) {
+    static EHCARSCaptureDisplayFn fn = NULL;
+    static BOOL tried = NO;
+    if (!tried) {
+        tried = YES;
+        fn = (EHCARSCaptureDisplayFn)eh_find_symbol("CARenderServerCaptureDisplay", kEHQuartzCorePaths, 3);
+        eh_log(@"[capture] CARenderServerCaptureDisplay %@", fn ? @"found" : @"missing");
     }
-    if (gCARSMode == 2 && gCARSCapture) {
-        IOSurfaceRef s = gCARSCapture(gCARSActivePort, cf, 0);
-        if (!s) return nil;
-        int nb = eh_surface_nonblack(s);
-        UIImage *img = nil;
-        if (nb >= 4) img = eh_image_from_surface(s);
-        CFRelease(s);
-        if (img) eh_log(@"[capture] carserver(capture) ok %@ nonblack=%d", NSStringFromCGSize(img.size), nb);
-        return img;
+    if (!fn) return nil;
+    for (NSString *name in @[@"LCD", @"Main", @"CLCD"]) {
+        CGImageRef cg = NULL;
+        @try {
+            cg = fn(0, (__bridge CFStringRef)name, NULL);
+        } @catch (NSException *e) {
+            eh_log(@"[capture] CaptureDisplay(0,'%s') exception: %@: %@", name.UTF8String, e.name, e.reason);
+            continue;
+        }
+        if (!cg) {
+            eh_log(@"[capture] CaptureDisplay(0,'%s') -> nil", name.UTF8String);
+            continue;
+        }
+        if (CFGetTypeID(cg) != CGImageGetTypeID()) {
+            eh_log(@"[capture] CaptureDisplay(0,'%s') 返回的不是 CGImage type=%lu", name.UTF8String, (unsigned long)CFGetTypeID(cg));
+            CFRelease(cg);
+            continue;
+        }
+        size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
+        UIImage *img = [UIImage imageWithCGImage:cg];
+        int nb = eh_image_nonblack(img);
+        eh_log(@"[capture] CaptureDisplay(0,'%s') -> CGImage %zux%zu nonblack=%d/1024", name.UTF8String, w, h, nb);
+        CGImageRelease(cg);
+        if (img && nb >= 8) {
+            eh_log(@"[capture] CaptureDisplay 命中：display='%s' %zux%zu", name.UTF8String, w, h);
+            eh_diag_save_capture(img);
+            return img;
+        }
     }
     return nil;
 }
@@ -980,71 +772,56 @@ static UIImage *eh_capture_legacy_uiimage(void) {
     }
 }
 
-/// 4) +[UIWindow createScreenIOSurface] + UICreateCGImageFromIOSurface（同样受后台状态限制）
-static UIImage *eh_capture_iosurface_old(void) {
-    Class winCls = NSClassFromString(@"UIWindow");
-    SEL sel = NSSelectorFromString(@"createScreenIOSurface");
-    if (!winCls || ![winCls respondsToSelector:sel]) return nil;
-    @try {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-        id surf = [winCls performSelector:sel];
-#pragma clang diagnostic pop
-        if (!surf) return nil;
-        UIImage *img = eh_image_from_surface((__bridge IOSurfaceRef)surf);
-        if (img) eh_log(@"[capture] createScreenIOSurface ok size=%@", NSStringFromCGSize(img.size));
-        return img;
-    } @catch (NSException *e) {
-        eh_log(@"[capture] createScreenIOSurface exception: %@", e.reason);
-        return nil;
-    }
-}
-
 UIImage * _Nullable eh_capture_screen_image(void) {
-    UIImage *img = eh_capture_carserver();
+    UIImage *img = eh_capture_capture_display();
     if (img) return img;
     img = eh_capture_create_uiimage();
     if (img) return img;
     img = eh_capture_legacy_uiimage();
     if (img) return img;
-    img = eh_capture_iosurface_old();
-    if (img) return img;
+    // createScreenIOSurface 拍的是本 App 自己的窗口（HUD 窗口透明 → 全黑），2.1.3 实测无用，已删
     eh_log(@"[capture] all strategies failed");
     return nil;
 }
 
 // ===== 系统级截屏：注入「音量上 + 电源」组合键，让 SpringBoard 自己走系统截屏 =====
-// SBScreenShotter 只在 SpringBoard 进程里存在，我们调不到；
-// 但系统截屏的入口就是硬件组合键，用 HID 事件系统把这一下按键“按”出来即可，
-// 截图会落到 DCIM，HUD 的 DCIM 监听随后接手识别。
+// 2.1.4 真机实测：只调 IOHIDEventCreateKeyboardEvent(5 参) + DispatchEvent 没有反应（DCIM 无新图），
+// 也不锁屏 —— 说明事件根本没被 SpringBoard 当按键收下。
+// 对照可正常工作的实现（witchan/ios-mcp HIDManager.m，外部 root 守护进程模拟硬件按键）补上三处关键缺失：
+//   ① 6 参创建：IOHIDEventCreateKeyboardEvent(alloc, mach_absolute_time(), page, usage, down, 0)
+//   ② IOHIDEventSetIntegerValue(ev, 4, 1)   // flags：内置事件
+//   ③ IOHIDEventSetSenderID(ev, 0x8000000817319372)  // 真实 HID 发送者 ID，没有它事件会被当成伪造丢弃
+// 客户端也用他们验证过的普通 IOHIDEventSystemClientCreate，不再用慢 5 秒的 CreateWithType。
 typedef struct __IOHIDEventSystemClient *EHHIDClientRef;
 typedef struct __IOHIDEvent *EHHIDEventRef;
 extern EHHIDClientRef IOHIDEventSystemClientCreate(CFAllocatorRef allocator);
-extern EHHIDEventRef IOHIDEventCreateKeyboardEvent(CFAllocatorRef allocator, uint64_t timeStamp, uint32_t usagePage, uint32_t usage, Boolean down);
+extern EHHIDEventRef IOHIDEventCreateKeyboardEvent(CFAllocatorRef allocator, uint64_t timeStamp, uint32_t usagePage, uint32_t usage, Boolean down, uint32_t options);
 extern void IOHIDEventSystemClientDispatchEvent(EHHIDClientRef client, EHHIDEventRef event);
+extern void IOHIDEventSetSenderID(EHHIDEventRef event, uint64_t senderID);
+extern void IOHIDEventSetIntegerValue(EHHIDEventRef event, uint32_t field, long value);
+
+static uint64_t const kEHHIDButtonSenderID = 0x8000000817319372ULL;
 
 static EHHIDClientRef eh_hid_dispatch_client(void) {
     static EHHIDClientRef c = NULL;
     static BOOL tried = NO;
     if (tried) return c;
     tried = YES;
-    // 优先用 Admin 型客户端（允许向系统派发事件），拿不到再退回普通客户端
-    typedef EHHIDClientRef (*CreateWithTypeFn)(CFAllocatorRef, int, dispatch_queue_t);
-    CreateWithTypeFn f = (CreateWithTypeFn)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientCreateWithType");
-    if (f) c = f(kCFAllocatorDefault, 1, NULL);
-    eh_log(@"[sysshot] client withType=%p client=%p", f, c);
-    if (!c) c = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
+    c = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
+    eh_log(@"[sysshot] client=%p senderID=0x%llx", c, (unsigned long long)kEHHIDButtonSenderID);
     if (!c) eh_log(@"[sysshot] 拿不到 HID 客户端");
     return c;
 }
 
 static void eh_hid_key(EHHIDClientRef c, uint32_t usage, BOOL down) {
     // usagePage 0x0C = Consumer：0xE9 音量上，0x30 电源键
-    EHHIDEventRef ev = IOHIDEventCreateKeyboardEvent(kCFAllocatorDefault, 0, 0x0C, usage, down);
+    EHHIDEventRef ev = IOHIDEventCreateKeyboardEvent(kCFAllocatorDefault, mach_absolute_time(), 0x0C, usage, down, 0);
     if (!ev) {
         eh_log(@"[sysshot] 创建按键事件失败 usage=0x%x down=%d", usage, (int)down);
         return;
     }
+    IOHIDEventSetIntegerValue(ev, 4, 1);
+    IOHIDEventSetSenderID(ev, kEHHIDButtonSenderID);
     IOHIDEventSystemClientDispatchEvent(c, ev);
     CFRelease(ev);
 }
@@ -1062,7 +839,7 @@ int eh_trigger_system_screenshot(void) {
     eh_hid_key(c, 0x30, NO);               // 电源 松开
     usleep(40 * 1000);
     eh_hid_key(c, 0xE9, NO);               // 音量上 松开
-    eh_log(@"[sysshot] 组合键已派发（音量上↓ 60ms → 电源↓ 110ms → 电源↑ → 音量上↑）");
+    eh_log(@"[sysshot] 组合键已派发（音量上↓ 60ms → 电源↓ 110ms → 电源↑ → 音量上↑），senderID 已带");
     return 1;
 }
 
