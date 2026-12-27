@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 玻璃质感卡片
 struct GlassCard<Content: View>: View {
@@ -62,5 +63,45 @@ struct SoftButtonStyle: ButtonStyle {
                     .stroke(Color.primary.opacity(0.08), lineWidth: 1)
             )
             .opacity(configuration.isPressed ? 0.7 : 1.0)
+    }
+}
+
+/// 挂在页面上：点击空白/开关等非输入框区域时自动收起键盘
+struct DismissKeyboardOnTapBackground: UIViewRepresentable {
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        weak var recognizer: UITapGestureRecognizer?
+        func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            var v = touch.view
+            while let cur = v {
+                if cur is UITextField || cur is UITextView { return false }
+                v = cur.superview
+            }
+            return true
+        }
+        @objc func tapped() {
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func attach(_ context: Context, view: UIView) {
+        guard context.coordinator.recognizer == nil, let window = view.window else { return }
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped))
+        tap.cancelsTouchesInView = false
+        tap.delegate = context.coordinator
+        window.addGestureRecognizer(tap)
+        context.coordinator.recognizer = tap
+    }
+    func makeUIView(context: Context) -> UIView {
+        let v = UIView()
+        v.isUserInteractionEnabled = false
+        v.backgroundColor = .clear
+        DispatchQueue.main.async { attach(context, view: v) }
+        return v
+    }
+    func updateUIView(_ uiView: UIView, context: Context) {
+        attach(context, view: uiView)
+    }
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        if let tap = coordinator.recognizer { tap.view?.removeGestureRecognizer(tap) }
     }
 }

@@ -1,11 +1,11 @@
 import SwiftUI
+import UIKit
 
 struct SettingsView: View {
     @State private var providerName = ""
     @State private var base = ""
     @State private var key = ""
     @State private var visionModel = ""
-    @State private var textModel = ""
     @State private var threshold = 0.55
     @State private var aiFallback = true
     @State private var aiVisionFallback = true
@@ -33,15 +33,14 @@ struct SettingsView: View {
                     SecureField("API Key（sk-...）", text: $key)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    modelRow(title: "识图模型", text: $visionModel, vision: true)
-                    modelRow(title: "文本模型", text: $textModel, vision: false)
+                    modelRow(title: "模型（识图/文本通用）", text: $visionModel, vision: true)
                 } header: {
                     Text("AI 接口（默认 DeepSeek 官网）")
                 } footer: {
                     if !message.isEmpty {
                         Text(message).foregroundColor(.secondary)
                     } else {
-                        Text("DeepSeek 官网：https://api.deepseek.com/v1，模型 deepseek-flash。Key 请到 platform.deepseek.com 创建后当场复制；也可选其他 OpenAI 兼容接口。")
+                        Text("DeepSeek 官网：https://api.deepseek.com/v1，模型 deepseek-flash（识图/文本共用这一个）。Key 请到 platform.deepseek.com 创建后当场复制。")
                     }
                 }
 
@@ -83,6 +82,14 @@ struct SettingsView: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.immediately)
+            .background(DismissKeyboardOnTapBackground())
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { dismissKeyboard() }
+                }
+            }
             .navigationTitle("设置")
             .onAppear { loadIfNeeded() }
             .onChange(of: providerName) { name in
@@ -116,7 +123,6 @@ struct SettingsView: View {
         base = p.aiBase
         key = p.aiKey
         visionModel = p.aiModel
-        textModel = p.aiTextModel
         threshold = p.threshold
         aiFallback = p.aiFallback
         aiVisionFallback = p.aiVisionFallback
@@ -136,7 +142,7 @@ struct SettingsView: View {
         }
         if !p.base.isEmpty { base = p.base }
         if let v = p.visionModel { visionModel = v }
-        if let t = p.textModel { textModel = t }
+        else if let t = p.textModel { visionModel = t }
         message = p.note
     }
 
@@ -145,8 +151,9 @@ struct SettingsView: View {
         p.aiProvider = providerName
         p.aiBase = base.trimmingCharacters(in: .whitespacesAndNewlines)
         p.aiKey = key
-        p.aiModel = visionModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        p.aiTextModel = textModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let modelValue = visionModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        p.aiModel = modelValue
+        p.aiTextModel = modelValue
         p.threshold = threshold
         p.aiFallback = aiFallback
         p.aiVisionFallback = aiVisionFallback
@@ -155,7 +162,11 @@ struct SettingsView: View {
         p.panelAutoClose = panelAutoClose
         p.panelAutoCloseSec = panelCloseSec
         p.customVisionModels = AiModelCatalog.addCustom(current: p.customVisionModels, name: visionModel)
-        p.customTextModels = AiModelCatalog.addCustom(current: p.customTextModels, name: textModel)
+        p.customTextModels = AiModelCatalog.addCustom(current: p.customTextModels, name: visionModel)
+    }
+
+    private func dismissKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
     private func testConnection() {

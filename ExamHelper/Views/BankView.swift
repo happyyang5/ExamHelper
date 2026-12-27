@@ -13,7 +13,10 @@ struct BankView: View {
     @State private var counts = [0, 0, 0]
 
     private var allowedTypes: [UTType] {
-        return [UTType(filenameExtension: "xlsx") ?? .data, .commaSeparatedText, .plainText]
+        var types: [UTType] = [.spreadsheet, .commaSeparatedText, .plainText, .data]
+        if let x = UTType(filenameExtension: "xlsx") { types.insert(x, at: 0) }
+        if let x = UTType(filenameExtension: "xls") { types.insert(x, at: 0) }
+        return types
     }
 
     var body: some View {
@@ -31,8 +34,30 @@ struct BankView: View {
 
                 List {
                     Section {
+                        Button {
+                            showImporter = true
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "square.and.arrow.down.on.square")
+                                    .foregroundColor(.blue)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("导入表格题库").font(.subheadline.bold()).foregroundColor(.primary)
+                                    Text("支持 .xlsx / .csv（可放「文件」App 里选择）").font(.caption).foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
+                            }
+                        }
+                        Button {
+                            adding = true
+                        } label: {
+                            Label("手动新增题目", systemImage: "plus.circle")
+                                .font(.subheadline)
+                        }
+                    }
+                    Section {
                         if questions.isEmpty {
-                            Text("暂无题目，点右上角「导入题库」或「+」新增")
+                            Text("暂无题目，点上面「导入表格题库」或「手动新增题目」")
                                 .font(.subheadline)
                                 .foregroundColor(.secondary)
                         }
