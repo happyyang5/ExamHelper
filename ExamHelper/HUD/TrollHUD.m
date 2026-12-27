@@ -114,9 +114,20 @@ static void eh_install_crash_handlers(void) {
 
 void eh_write_heartbeat(void) {
     NSString *s = [NSString stringWithFormat:@"%ld", (long)time(NULL)];
-    [s writeToFile:kEHBeatPath atomically:NO encoding:NSUTF8StringEncoding error:nil];
-    chmod(kEHBeatPath.UTF8String, 0666);
-    if (getuid() == 0) chown(kEHBeatPath.UTF8String, 501, 501);
+    // 先写临时文件再 rename 原子替换：旧写法直接覆盖，watchdog 可能刚好读到被 truncate 的空文件，
+    // 于是把活得好好的 HUD 判成「心跳停摆 9999s」杀掉重启（21:03:38 那次误杀就是这么来的）。
+    NSString *tmp = [kEHBeatPath stringByAppendingString:@".tmp"];
+    BOOL ok = [s writeToFile:tmp atomically:NO encoding:NSUTF8StringEncoding error:nil];
+    if (ok) {
+        chmod(tmp.UTF8String, 0666);
+        if (getuid() == 0) chown(tmp.UTF8String, 501, 501);
+        if (rename(tmp.UTF8String, kEHBeatPath.UTF8String) != 0) ok = NO;
+    }
+    if (!ok) {
+        [s writeToFile:kEHBeatPath atomically:NO encoding:NSUTF8StringEncoding error:nil];
+        chmod(kEHBeatPath.UTF8String, 0666);
+        if (getuid() == 0) chown(kEHBeatPath.UTF8String, 501, 501);
+    }
 }
 
 static long eh_read_heartbeat(void) {
@@ -377,8 +388,9 @@ void eh_run_watchdog(void) {
         time_t spawnTime = 0;
         BOOL started = NO;
         int quickDeaths = 0;
+        int staleHits = 0;
         const long kBeatStaleSec = 12;
-        const int kGraceSec = 9;
+        const int kGraceSec = 12;
         const int kQuickDeathSec = 4;
 
         while (1) {
@@ -400,14 +412,26 @@ void eh_run_watchdog(void) {
                         long beat = eh_read_heartbeat();
                         long age = (beat > 0) ? (now - beat) : 9999;
                         if (age > kBeatStaleSec) {
-                            eh_log(@"watchdog: HUD(pid=%d) 心跳停摆 %lds，疑似被系统挂起/冻结，杀掉重启", (int)hp, age);
-                            kill(hp, SIGKILL);
-                            usleep(300 * 1000);
-                            // 回收被杀的子进程
-                            while (waitpid(-1, &st, WNOHANG) > 0) {}
-                            alive = NO;
+                            // 连续两次读到停摆才动手，单次读失败（文件正在替换等）不算数
+                            staleHits++;
+                            eh_log(@"watchdog: HUD(pid=%d) 心跳异常 age=%ld beat=%ld（第 %d/2 次确认）",
+                                   (int)hp, age, beat, staleHits);
+                            if (staleHits >= 2) {
+                                eh_log(@"watchdog: HUD(pid=%d) 确认被系统挂起/冻结，杀掉重启", (int)hp);
+                                kill(hp, SIGKILL);
+                                staleHits = 0;
+                                usleep(300 * 1000);
+                                // 回收被杀的子进程
+                                while (waitpid(-1, &st, WNOHANG) > 0) {}
+                                alive = NO;
+                            }
+                        } else if (staleHits > 0) {
+                            eh_log(@"watchdog: 心跳恢复 beat=%ld，撤销重启", beat);
+                            staleHits = 0;
                         }
                     }
+                } else {
+                    staleHits = 0;
                 }
 
                 if (!alive) {
@@ -720,6 +744,73 @@ static void eh_cars_init(void) {
     eh_log(@"[capture] CARenderServer 探测全部失败");
 }
 
+/// 诊断：抽 32x32 个点看抓到的 surface 到底是不是黑的（mean/min/max/nonblack），
+/// 同时把首帧另存一份 JPEG 到共享目录，方便在「文件」App 里直接看画面。
+static void eh_diag_surface(IOSurfaceRef s, const char *tag) {
+    if (!s) return;
+    @try {
+        if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) != 0) {
+            eh_log(@"[diag] %s lock failed", tag);
+            return;
+        }
+        size_t w = IOSurfaceGetWidth(s), h = IOSurfaceGetHeight(s), bpr = IOSurfaceGetBytesPerRow(s);
+        const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(s);
+        if (base && w > 8 && h > 8 && bpr >= w * 4) {
+            unsigned long long sum = 0, nonblack = 0, n = 0;
+            int mn = 255, mx = 0;
+            uint32_t centerPx = 0;
+            int cr = 0, cg = 0, cb = 0, ca = 0;
+            for (int gy = 0; gy < 32; gy++) {
+                for (int gx = 0; gx < 32; gx++) {
+                    size_t x = (size_t)(((double)gx + 0.5) * (double)w / 32.0);
+                    size_t y = (size_t)(((double)gy + 0.5) * (double)h / 32.0);
+                    const uint8_t *p = base + y * bpr + x * 4;
+                    int b = p[0], g = p[1], r = p[2], a = p[3];
+                    int lum = (r * 30 + g * 59 + b * 11) / 100;
+                    sum += (unsigned long long)lum;
+                    if (lum < mn) mn = lum;
+                    if (lum > mx) mx = lum;
+                    if (r + g + b > 24) nonblack++;
+                    n++;
+                    if (gx == 16 && gy == 16) {
+                        cr = r; cg = g; cb = b; ca = a;
+                        memcpy(&centerPx, p, 4);
+                    }
+                }
+            }
+            eh_log(@"[diag] surface(%s) %zux%zu bpr=%zu lum mean=%.1f min=%d max=%d nonblack=%llu/%llu center rgba=%d,%d,%d,%d raw=0x%08x",
+                   tag, w, h, bpr, n ? (double)sum / (double)n : 0.0, mn, mx, nonblack, n,
+                   cr, cg, cb, ca, centerPx);
+        } else {
+            eh_log(@"[diag] %s bad geometry %zux%zu bpr=%zu base=%d", tag, w, h, bpr, base != NULL);
+        }
+        IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+    } @catch (NSException *e) {
+        eh_log(@"[diag] surface stats exception: %@", e.reason);
+    }
+}
+
+static void eh_diag_save_capture(UIImage *img) {
+    if (!img) return;
+    @try {
+        NSData *jpg = UIImageJPEGRepresentation(img, 0.6);
+        if (!jpg) {
+            eh_log(@"[diag] JPEG encode failed");
+            return;
+        }
+        NSString *p = @"/var/mobile/Library/Caches/com.amcc.examhelper.ios/capture_last.jpg";
+        if ([jpg writeToFile:p atomically:YES]) {
+            chmod(p.UTF8String, 0666);
+            if (getuid() == 0) chown(p.UTF8String, 501, 501);
+            eh_log(@"[diag] saved capture_last.jpg %lu bytes", (unsigned long)jpg.length);
+        } else {
+            eh_log(@"[diag] write capture_last.jpg failed errno=%d", errno);
+        }
+    } @catch (NSException *e) {
+        eh_log(@"[diag] save capture exception: %@", e.reason);
+    }
+}
+
 static UIImage *eh_capture_carserver(void) {
     eh_cars_init();
     if (!gCARSOK || !gCARSDisplay) return nil;
@@ -730,8 +821,12 @@ static UIImage *eh_capture_carserver(void) {
             eh_log(@"[capture] RenderDisplay failed kr=0x%x", (unsigned)kr);
             return nil;
         }
+        eh_diag_surface(gCARSSurface, gCARSDisplay.UTF8String);
         UIImage *img = eh_image_from_surface(gCARSSurface);
-        if (img) eh_log(@"[capture] carserver ok %@", NSStringFromCGSize(img.size));
+        if (img) {
+            eh_log(@"[capture] carserver ok %@", NSStringFromCGSize(img.size));
+            eh_diag_save_capture(img);
+        }
         return img;
     }
     if (gCARSMode == 2 && gCARSCapture) {

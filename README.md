@@ -48,7 +48,7 @@
 cd /vol1/1000/update/考试软件/ios-universal
 git init
 git add -A
-git commit -m "ExamHelper iOS dual v2.1.1"
+git commit -m "ExamHelper iOS dual v2.1.2"
 git branch -M main
 git remote add origin https://github.com/<你的用户名>/<仓库名>.git
 git push -u origin main

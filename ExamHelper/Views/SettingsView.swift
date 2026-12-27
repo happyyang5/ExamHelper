@@ -238,6 +238,7 @@ struct SettingsView: View {
         if hudTickN % 4 == 0 {
             // 定期把日志导出到 Documents，万一日志界面来不及看也能从「文件」App 拿到
             AppPaths.exportHudLog()
+            AppPaths.exportCapture()
         }
         let running = eh_is_hud_running() != 0
         if running != hudEnabled {

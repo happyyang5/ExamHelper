@@ -79,6 +79,18 @@ enum AppPaths {
         try? fm.copyItem(atPath: hudLogPath, toPath: dst.path)
     }
 
+    static var captureLastPath: String { return dataDir + "/capture_last.jpg" }
+
+    /// 把最近一次抓屏图复制到 Documents，便于在「文件」App 里核对抓到的画面是否正确
+    static func exportCapture() {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: captureLastPath),
+              let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        let dst = docs.appendingPathComponent("capture_last.jpg")
+        try? fm.removeItem(at: dst)
+        try? fm.copyItem(atPath: captureLastPath, toPath: dst.path)
+    }
+
     /// 读取 hud.log 最后若干行（设置页诊断展示用）
     static func hudLogTail(_ maxLines: Int = 10) -> String {
         guard let s = try? String(contentsOfFile: hudLogPath, encoding: .utf8) else { return "" }
