@@ -84,13 +84,13 @@ final class Prefs {
     }
 
     var customVisionModels: [String] {
-        get { splitModels(d.string(forKey: K_CUSTOM_VISION_MODELS) ?? "") }
-        set { d.set(joinModels(newValue), forKey: K_CUSTOM_VISION_MODELS) }
+        get { Prefs.splitModels(d.string(forKey: K_CUSTOM_VISION_MODELS) ?? "") }
+        set { d.set(Prefs.joinModels(newValue), forKey: K_CUSTOM_VISION_MODELS) }
     }
 
     var customTextModels: [String] {
-        get { splitModels(d.string(forKey: K_CUSTOM_TEXT_MODELS) ?? "") }
-        set { d.set(joinModels(newValue), forKey: K_CUSTOM_TEXT_MODELS) }
+        get { Prefs.splitModels(d.string(forKey: K_CUSTOM_TEXT_MODELS) ?? "") }
+        set { d.set(Prefs.joinModels(newValue), forKey: K_CUSTOM_TEXT_MODELS) }
     }
 
     var threshold: Double {
