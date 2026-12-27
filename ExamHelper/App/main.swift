@@ -7,6 +7,9 @@ if ehArgs.count > 1 {
     case "-hud":
         eh_run_hud_main(Int32(CommandLine.argc), CommandLine.unsafeArgv)
         exit(0)
+    case "-watch":
+        eh_run_watchdog()
+        exit(0)
     case "-exit":
         eh_exit_hud()
         exit(0)

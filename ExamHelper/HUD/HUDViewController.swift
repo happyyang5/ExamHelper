@@ -41,6 +41,7 @@ final class HUDViewController: UIViewController {
             }
             self.lastTick = now
             self.tickCount += 1
+            eh_write_heartbeat()
             if self.tickCount % 4 == 0 {
                 eh_fix_data_ownership()
             }
@@ -81,21 +82,35 @@ final class HUDViewController: UIViewController {
         }
         // 我刚注入的 HUD 进程可能不在系统截屏服务的白名单里，直接抓屏容易失败，
         // 于是回退：看最近 8 秒内是否已经有用户手动截的图，没有就明确提示按物理键。
-        if let recent = findNewestScreenshot(after: Date().addingTimeInterval(-8.0)),
-           let data = try? Data(contentsOf: recent.0),
-           let img = UIImage(data: data), img.size.width > 100 {
-            lastSeenDate = recent.1
-            eh_log_s("[hud] 直接抓屏失败，改用最近的手动截图：\(recent.0.lastPathComponent)")
-            startSearch(image: img)
-            return
-        }
-        eh_log_s("[hud] 直接抓屏失败且无最近的截图，提示手动截屏")
+        // 查 DCIM 放到后台队列，别让主线程停摆（否则 watchdog 会误判心跳超时）。
+        eh_log_s("[hud] 直接抓屏失败，后台查找最近 8 秒的截图")
         hideWork?.cancel()
-        showPanel(title: "请手动截屏",
-                  answer: "直接抓屏不可用",
-                  color: .systemOrange,
-                  options: [],
-                  footer: "请同时按 电源键 + 音量上 截屏，约 1 秒后悬浮球会自动识别并弹出答案")
+        showPanel(title: "点球识别", answer: "正在查找最近的截图…", color: .white, options: [], footer: "")
+        let since = Date().addingTimeInterval(-8.0)
+        scanQueue.async { [weak self] in
+            guard let self = self else { return }
+            var found: (URL, Date, UIImage)? = nil
+            if let recent = self.findNewestScreenshot(after: since),
+               let data = try? Data(contentsOf: recent.0),
+               let img = UIImage(data: data), img.size.width > 100 {
+                found = (recent.0, recent.1, img)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if let f = found {
+                    self.lastSeenDate = f.1
+                    eh_log_s("[hud] 改用最近的手动截图：\(f.0.lastPathComponent)")
+                    self.startSearch(image: f.2)
+                    return
+                }
+                eh_log_s("[hud] 无最近截图，提示手动截屏")
+                self.showPanel(title: "请手动截屏",
+                               answer: "直接抓屏不可用",
+                               color: .systemOrange,
+                               options: [],
+                               footer: "请同时按 电源键 + 音量上 截屏，约 1 秒后悬浮球会自动识别并弹出答案")
+            }
+        }
     }
 
     override func viewDidLayoutSubviews() {

@@ -228,6 +228,12 @@ struct SettingsView: View {
             return
         }
         if AppPaths.hudIntent {
+            if eh_is_watchdog_running() != 0 {
+                // 守护进程还活着：HUD 掉了由它 1 秒内重新拉起，这里只等结果，不重复拉起
+                hudMessage = "悬浮球正在由守护进程拉起…"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { refreshHUD() }
+                return
+            }
             if !didAutoRestart {
                 if Date().timeIntervalSince(AppPaths.lastHudAttempt) < 6.0 {
                     // 刚刚有启动流程在拉起了，稍后再看结果，避免并发重复拉起
@@ -260,6 +266,11 @@ struct SettingsView: View {
             AppPaths.lastHudAttempt = Date()
             hudMessage = "正在启动悬浮球…"
             didAutoRestart = false
+            if eh_is_watchdog_running() != 0 {
+                // 守护进程已经在跑，不必重启一遍
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { refreshHUD() }
+                return
+            }
             DispatchQueue.global(qos: .userInitiated).async {
                 let rc = eh_set_hud_enabled(1)
                 DispatchQueue.main.async {

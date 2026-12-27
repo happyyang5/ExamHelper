@@ -40,6 +40,8 @@ extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, v
 static NSString * const kEHDir = @"/var/mobile/Library/Caches/com.amcc.examhelper.ios";
 static NSString * const kEHPidPath = @"/var/mobile/Library/Caches/com.amcc.examhelper.ios/hud.pid";
 static NSString * const kEHLogPath = @"/var/mobile/Library/Caches/com.amcc.examhelper.ios/hud.log";
+static NSString * const kEHBeatPath = @"/var/mobile/Library/Caches/com.amcc.examhelper.ios/hud.beat";
+static NSString * const kEHWatchPidPath = @"/var/mobile/Library/Caches/com.amcc.examhelper.ios/hud.watch.pid";
 
 // MARK: - 诊断日志
 
@@ -104,6 +106,21 @@ static void eh_install_crash_handlers(void) {
     }
 }
 
+// MARK: - HUD 心跳（给 watchdog 判断是否被挂起）
+
+void eh_write_heartbeat(void) {
+    NSString *s = [NSString stringWithFormat:@"%ld", (long)time(NULL)];
+    [s writeToFile:kEHBeatPath atomically:NO encoding:NSUTF8StringEncoding error:nil];
+    chmod(kEHBeatPath.UTF8String, 0666);
+    if (getuid() == 0) chown(kEHBeatPath.UTF8String, 501, 501);
+}
+
+static long eh_read_heartbeat(void) {
+    NSString *s = [NSString stringWithContentsOfFile:kEHBeatPath encoding:NSUTF8StringEncoding error:nil];
+    if (!s) return 0;
+    return (long)[s longLongValue];
+}
+
 // MARK: - 属主修复
 
 void eh_fix_data_ownership(void) {
@@ -144,6 +161,15 @@ static BOOL eh_pid_alive(pid_t pid) {
 
 int eh_is_hud_running(void) {
     pid_t pid = eh_pid_from_file();
+    if (pid <= 0) return 0;
+    return eh_pid_alive(pid) ? 1 : 0;
+}
+
+/// 守护进程是否在运行（它在的话，HUD 掉了由它负责拉起，主 App 不要重复拉起）
+int eh_is_watchdog_running(void) {
+    NSString *s = [NSString stringWithContentsOfFile:kEHWatchPidPath encoding:NSUTF8StringEncoding error:nil];
+    if (!s) return 0;
+    pid_t pid = (pid_t)[s intValue];
     if (pid <= 0) return 0;
     return eh_pid_alive(pid) ? 1 : 0;
 }
@@ -192,11 +218,15 @@ void eh_exit_hud(void) {
         }
     }
     int k = eh_kill_other_root_instances();
+    // 再扫一遍：防止 watchdog 刚好在两次枚举之间又拉起一个 HUD
+    usleep(180 * 1000);
+    k += eh_kill_other_root_instances();
     BOOL dead = killedPid || k > 0 || pid <= 0 || !eh_pid_alive(pid) || getuid() == 0;
     if (dead) {
         pid_t now = eh_pid_from_file();
         if (now == pid || now <= 0) unlink([kEHPidPath UTF8String]);
     }
+    unlink([kEHWatchPidPath UTF8String]);
     eh_log(@"exit_hud done: pid=%d killedPid=%d killedRoot=%d dead=%d uid=%d", (int)pid, killedPid, k, dead, (int)getuid());
 }
 
@@ -243,6 +273,85 @@ static void eh_wait_child(pid_t pid, int maxMs) {
     }
 }
 
+// MARK: - HUD 守护进程（-watch）
+// 纯 Foundation 循环，不初始化 UIKit，不会被前后台挂起；负责：
+//   1) 轮询 hud.pid，HUD 进程没了就重新拉起
+//   2) 轮询 HUD 写的心跳 hud.beat，进程还在但心跳停摆（被系统挂起/冻结）→ 杀掉重启
+//   3) 连续秒退时冷却，防止崩溃循环
+void eh_run_watchdog(void) {
+    @autoreleasepool {
+        [[NSFileManager defaultManager] createDirectoryAtPath:kEHDir
+                                  withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *myPid = [NSString stringWithFormat:@"%d", (int)getpid()];
+        [myPid writeToFile:kEHWatchPidPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        chown(kEHWatchPidPath.UTF8String, 501, 501);
+        chmod(kEHWatchPidPath.UTF8String, 0644);
+        eh_log(@"===== watchdog start pid=%d uid=%d =====", (int)getpid(), (int)getuid());
+
+        time_t spawnTime = 0;
+        BOOL started = NO;
+        int quickDeaths = 0;
+        const long kBeatStaleSec = 12;
+        const int kGraceSec = 9;
+        const int kQuickDeathSec = 4;
+
+        while (1) {
+            @autoreleasepool {
+                // 回收自己拉起的 HUD 子进程
+                int st = 0;
+                pid_t r;
+                while ((r = waitpid(-1, &st, WNOHANG)) > 0) {
+                    eh_log(@"watchdog: 回收子进程 pid=%d status=0x%x", (int)r, st);
+                }
+
+                pid_t hp = eh_pid_from_file();
+                BOOL alive = (hp > 0) && eh_pid_alive(hp);
+                long now = (long)time(NULL);
+
+                if (alive) {
+                    BOOL inGrace = started && (now - (long)spawnTime) < kGraceSec;
+                    if (!inGrace) {
+                        long beat = eh_read_heartbeat();
+                        long age = (beat > 0) ? (now - beat) : 9999;
+                        if (age > kBeatStaleSec) {
+                            eh_log(@"watchdog: HUD(pid=%d) 心跳停摆 %lds，疑似被系统挂起/冻结，杀掉重启", (int)hp, age);
+                            kill(hp, SIGKILL);
+                            usleep(300 * 1000);
+                            // 回收被杀的子进程
+                            while (waitpid(-1, &st, WNOHANG) > 0) {}
+                            alive = NO;
+                        }
+                    }
+                }
+
+                if (!alive) {
+                    if (started) {
+                        long lived = now - (long)spawnTime;
+                        if (lived < kQuickDeathSec) {
+                            quickDeaths++;
+                            eh_log(@"watchdog: HUD 启动后 %lds 就退出（连续第 %d 次）", lived, quickDeaths);
+                        } else {
+                            quickDeaths = 0;
+                            eh_log(@"watchdog: HUD 进程已不在（存活约 %lds 后退出）", lived);
+                        }
+                    }
+                    if (quickDeaths >= 4) {
+                        eh_log(@"watchdog: 连续快速失败，冷却 10 秒再试");
+                        sleep(10);
+                        quickDeaths = 0;
+                    }
+                    eh_log(@"watchdog: 拉起 HUD");
+                    spawnTime = time(NULL);
+                    started = YES;
+                    int rc = eh_spawn_self(@"-hud", YES, NULL);
+                    eh_log(@"watchdog: spawn -hud rc=%d", rc);
+                }
+            }
+            usleep(1000 * 1000);
+        }
+    }
+}
+
 /// 返回 0 成功；非 0 表示失败（普通沙盒安装下一般返回负值）
 int eh_set_hud_enabled(int enabled) {
     eh_log(@"set_hud_enabled(%d) caller pid=%d uid=%d", enabled, (int)getpid(), (int)getuid());
@@ -268,8 +377,10 @@ int eh_set_hud_enabled(int enabled) {
     // 再等一下 pid 文件消失（-exit 退出前已 unlink）
     for (int i = 0; i < 10 && eh_is_hud_running(); i++) usleep(50 * 1000);
 
-    int rc = eh_spawn_self(@"-hud", YES, NULL);
-    eh_log(@"set_hud_enabled(1) spawn -hud rc=%d", rc);
+    // 拉起守护进程，由它启动并保活 HUD（HUD 被挂起/杀掉后自动重建）
+    unlink([kEHBeatPath UTF8String]);
+    int rc = eh_spawn_self(@"-watch", YES, NULL);
+    eh_log(@"set_hud_enabled(1) spawn -watch rc=%d", rc);
     return rc;
 }
 
@@ -625,6 +736,7 @@ void eh_run_hud_main(int argc, char *argv[]) {
         BOOL wrotePid = [pidStr writeToFile:kEHPidPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         chown([kEHPidPath UTF8String], 501, 501);
         chmod([kEHPidPath UTF8String], 0644);
+        eh_write_heartbeat();
         eh_log(@"pid file written=%d path=%@", wrotePid, kEHPidPath);
 
         setpriority(PRIO_PROCESS, 0, -20);
