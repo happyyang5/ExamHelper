@@ -69,6 +69,16 @@ enum AppPaths {
     /// 最近一次尝试拉起 HUD 的时间（进程内），避免启动流程与设置页同时重复拉起
     static var lastHudAttempt: Date = .distantPast
 
+    /// 把 hud.log 复制到 App 的 Documents 目录（Info.plist 开了 UIFileSharingEnabled，
+    /// 可在「文件」App → 我的 iPhone → 悬浮搜题助手 里直接看到 hud.log）
+    static func exportHudLog() {
+        let fm = FileManager.default
+        guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        let dst = docs.appendingPathComponent("hud.log")
+        try? fm.removeItem(at: dst)
+        try? fm.copyItem(atPath: hudLogPath, toPath: dst.path)
+    }
+
     /// 读取 hud.log 最后若干行（设置页诊断展示用）
     static func hudLogTail(_ maxLines: Int = 10) -> String {
         guard let s = try? String(contentsOfFile: hudLogPath, encoding: .utf8) else { return "" }

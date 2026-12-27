@@ -206,6 +206,77 @@ static int eh_kill_other_root_instances(void) {
     return killed;
 }
 
+/// 读取指定 pid 的 argv[1]（例如 "-hud" / "-watch" / "-exit"），读不到则空串
+static void eh_proc_arg1(pid_t pid, char *out, size_t outSize) {
+    if (outSize == 0) return;
+    out[0] = 0;
+    int mib[3] = { CTL_KERN, KERN_PROCARGS2, pid };
+    size_t size = 0;
+    if (sysctl(mib, 3, NULL, &size, NULL, 0) != 0 || size < sizeof(int) || size > 128 * 1024) return;
+    char *buf = (char *)malloc(size);
+    if (!buf) return;
+    if (sysctl(mib, 3, buf, &size, NULL, 0) != 0) {
+        free(buf);
+        return;
+    }
+    int argc = 0;
+    memcpy(&argc, buf, sizeof(argc));
+    if (argc < 2) {
+        free(buf);
+        return;
+    }
+    size_t off = sizeof(argc);
+    while (off < size && buf[off] != 0) off++;          // 跳过 exec_path
+    while (off < size && buf[off] == 0) off++;          // 跳过填充 0，到 argv[0]
+    while (off < size && buf[off] != 0) off++;          // 跳过 argv[0]
+    while (off < size && buf[off] == 0) off++;          // 到 argv[1]
+    if (off < size) {
+        size_t i = 0;
+        while (off + i < size && buf[off + i] != 0 && i + 1 < outSize) {
+            out[i] = buf[off + i];
+            i++;
+        }
+        out[i] = 0;
+    }
+    free(buf);
+}
+
+/// 杀掉本 App 所有 root 实例中、argv[1] 等于 wanted 的进程（不含自己）。仅 root 调用有效。
+static int eh_kill_root_instances_with_arg(const char *wanted) {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t len = 0;
+    if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0) return 0;
+    struct kinfo_proc *procs = (struct kinfo_proc *)malloc(len);
+    if (!procs) return 0;
+    if (sysctl(mib, 4, procs, &len, NULL, 0) != 0) {
+        free(procs);
+        return 0;
+    }
+    int n = (int)(len / sizeof(struct kinfo_proc));
+    int killed = 0;
+    pid_t me = getpid();
+    for (int i = 0; i < n; i++) {
+        struct kinfo_proc *p = &procs[i];
+        pid_t pid = p->kp_proc.p_pid;
+        if (pid <= 0 || pid == me) continue;
+        if (p->kp_eproc.e_ucred.cr_uid != 0) continue;
+        char name[32];
+        strncpy(name, p->kp_proc.p_comm, sizeof(name) - 1);
+        name[sizeof(name) - 1] = 0;
+        if (strncmp(name, "ExamHelper", 10) != 0) continue;
+        char a1[64];
+        eh_proc_arg1(pid, a1, sizeof(a1));
+        if (strcmp(a1, wanted) == 0) {
+            if (kill(pid, SIGKILL) == 0) {
+                killed++;
+                eh_log(@"kill root %s instance pid=%d", wanted, (int)pid);
+            }
+        }
+    }
+    free(procs);
+    return killed;
+}
+
 /// 杀掉 HUD（若自己不是 root，kill 会失败，需要先 spawn 一个 root 的 -exit 进程来做）
 void eh_exit_hud(void) {
     pid_t pid = eh_pid_from_file();
@@ -287,6 +358,16 @@ void eh_run_watchdog(void) {
         chown(kEHWatchPidPath.UTF8String, 501, 501);
         chmod(kEHWatchPidPath.UTF8String, 0644);
         eh_log(@"===== watchdog start pid=%d uid=%d =====", (int)getpid(), (int)getuid());
+
+        // 清理旧实例：只允许一个守护进程 + 一个 HUD
+        int oldWatch = eh_kill_root_instances_with_arg("-watch");
+        int oldHud = eh_kill_root_instances_with_arg("-hud");
+        if (oldWatch > 0 || oldHud > 0) {
+            eh_log(@"watchdog: 启动清理，旧守护=%d 旧HUD=%d", oldWatch, oldHud);
+            usleep(200 * 1000);
+        }
+        unlink([kEHPidPath UTF8String]);
+        unlink([kEHBeatPath UTF8String]);
 
         time_t spawnTime = 0;
         BOOL started = NO;
@@ -729,6 +810,9 @@ void eh_run_hud_main(int argc, char *argv[]) {
         [[NSFileManager defaultManager] createDirectoryAtPath:kEHDir
                                   withIntermediateDirectories:YES attributes:nil error:nil];
         eh_install_crash_handlers();
+        // 保证只有一个 HUD：清掉其它残留的 -hud 实例（不动守护进程 -watch）
+        int strayHud = eh_kill_root_instances_with_arg("-hud");
+        if (strayHud > 0) eh_log(@"清理了 %d 个旧 HUD 实例", strayHud);
         eh_log(@"===== HUD main start pid=%d uid=%d iOS=%@ =====",
                (int)getpid(), (int)getuid(), [[UIDevice currentDevice] systemVersion]);
 

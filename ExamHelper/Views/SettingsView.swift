@@ -22,6 +22,8 @@ struct SettingsView: View {
     @State private var hudMessage = ""
     @State private var hudLog = ""
     @State private var didAutoRestart = false
+    @State private var copied = false
+    @State private var hudTickN = 0
     private let hudTick = Timer.publish(every: 1.2, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -36,9 +38,19 @@ struct SettingsView: View {
                     TextField("接口地址 Base URL", text: $base)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    SecureField("API Key（sk-...）", text: $key)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    HStack(spacing: 8) {
+                        SecureField("API Key（sk-...）", text: $key)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button("粘贴") {
+                            if let s = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !s.isEmpty {
+                                key = s
+                            }
+                        }
+                        .font(.subheadline)
+                        .buttonStyle(.bordered)
+                    }
                     modelRow(title: "模型（识图/文本通用）", text: $visionModel, vision: true)
                 } header: {
                     Text("AI 接口（默认 DeepSeek 官网）")
@@ -79,12 +91,26 @@ struct SettingsView: View {
                             Text(hudMessage).font(.caption).foregroundColor(.secondary)
                         }
                         if !hudLog.isEmpty {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("诊断日志（最新）").font(.caption2).foregroundColor(.secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text("诊断日志（最新 16 行，自动刷新）").font(.caption2).foregroundColor(.secondary)
+                                    Spacer()
+                                    Button(copied ? "已复制 ✓" : "复制日志") {
+                                        let full = AppPaths.hudLogTail(80)
+                                        UIPasteboard.general.string = full.isEmpty ? hudLog : full
+                                        AppPaths.exportHudLog()
+                                        copied = true
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+                                    }
+                                    .font(.caption)
+                                    .buttonStyle(.bordered)
+                                }
                                 Text(hudLog)
                                     .font(.system(size: 10, design: .monospaced))
                                     .foregroundColor(.secondary)
-                                    .textSelection(.enabled)
+                                Text("点「复制日志」会复制最近 80 行，并导出到「文件」App → 我的 iPhone → 悬浮搜题助手 → hud.log")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
                             }
                         }
                     } else {
@@ -207,7 +233,12 @@ struct SettingsView: View {
 
     private func tickHUD() {
         guard AppPaths.isTrollMode else { return }
+        hudTickN += 1
         hudLog = AppPaths.hudLogTail(16)
+        if hudTickN % 4 == 0 {
+            // 定期把日志导出到 Documents，万一日志界面来不及看也能从「文件」App 拿到
+            AppPaths.exportHudLog()
+        }
         let running = eh_is_hud_running() != 0
         if running != hudEnabled {
             refreshHUD()
