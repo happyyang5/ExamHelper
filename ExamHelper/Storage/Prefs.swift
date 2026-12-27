@@ -26,7 +26,7 @@ final class Prefs {
     static let DEFAULT_AI_BASE = "https://api.deepseek.com/v1"
     static let DEFAULT_AI_MODEL = "deepseek-flash"
     static let DEFAULT_AI_TEXT_MODEL = "deepseek-flash"
-    static let DEFAULT_PANEL_CLOSE_SEC = 6
+    static let DEFAULT_PANEL_CLOSE_SEC = 3
     private let LEGACY_AI_MODEL = "cn:deepseek-v4.1-flash"
 
     init() {

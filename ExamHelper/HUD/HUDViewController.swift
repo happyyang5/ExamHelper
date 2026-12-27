@@ -347,14 +347,16 @@ final class HUDViewController: UIViewController {
 
     private func scheduleHide() {
         hideWork?.cancel()
+        hideWork = nil
         let prefs = Prefs.shared
+        // 「自动关闭」关掉 = 答案框一直留着，等下一次识别/点球自然替换（旧代码反着写成 max(10,…) 后照样关）
         if !prefs.panelAutoClose {
-            let work = DispatchWorkItem { [weak self] in self?.hidePanel() }
-            hideWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + Double(max(10, prefs.panelAutoCloseSec)), execute: work)
+            eh_log_s("[hud] 答案框自动关闭已关，保持显示")
             return
         }
-        let sec = Double(max(3, prefs.panelAutoCloseSec))
+        // 旧代码写死 max(3, sec)，设 1~2 秒会被抬成 3 秒，所以“改了没用”；现在按设置原值走（Prefs 已限 1...300）
+        let sec = Double(max(1, prefs.panelAutoCloseSec))
+        eh_log_s("[hud] 答案框 \(sec) 秒后自动关闭")
         let work = DispatchWorkItem { [weak self] in self?.hidePanel() }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + sec, execute: work)
@@ -364,7 +366,8 @@ final class HUDViewController: UIViewController {
         UIView.animate(withDuration: 0.25, animations: { [weak self] in
             self?.panel.alpha = 0
         }, completion: { [weak self] _ in
-            self?.panel.isHidden = true
+            // 动画期间如果又弹出了新答案（showPanel 把 alpha 设回 1），这次完成回调不能再把它藏掉
+            if let self = self, self.panel.alpha == 0 { self.panel.isHidden = true }
         })
     }
 }

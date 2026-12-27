@@ -13,7 +13,7 @@ struct SettingsView: View {
     @State private var autoAddAi = true
     @State private var ocrEnabled = true
     @State private var panelAutoClose = true
-    @State private var panelCloseSec = 6
+    @State private var panelCloseSec = 3
     @State private var message = ""
     @State private var testing = false
     @State private var loaded = false
@@ -154,6 +154,8 @@ struct SettingsView: View {
             .navigationTitle("设置")
             .onAppear { loadIfNeeded(); refreshHUD() }
             .onReceive(hudTick) { _ in tickHUD() }
+            .onChange(of: panelAutoClose) { _ in savePanelPrefsNow() }
+            .onChange(of: panelCloseSec) { _ in savePanelPrefsNow() }
             .onChange(of: providerName) { name in
                 if !providerInit {
                     providerInit = true
@@ -176,6 +178,15 @@ struct SettingsView: View {
             }
             .font(.subheadline)
         }
+    }
+
+    /// 「答案框」的开关/秒数改动立即落盘，不用等点「保存设置」——之前只点 Stepper 不点保存，
+    /// 设置页自己的 @State 变了但 prefs.plist 没写，HUD 读到的还是旧值（重启后也回到旧值）
+    private func savePanelPrefsNow() {
+        guard loaded else { return }
+        let p = Prefs.shared
+        p.panelAutoClose = panelAutoClose
+        p.panelAutoCloseSec = panelCloseSec
     }
 
     private func loadIfNeeded() {
