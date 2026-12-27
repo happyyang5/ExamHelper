@@ -630,16 +630,21 @@ static UIImage *eh_image_from_surface(IOSurfaceRef surface) {
 
 // ---- 1) CARenderServer：让合成器把整屏渲染进我们自己的 IOSurface，不受进程前后台状态限制 ----
 
-typedef kern_return_t (*EHCARSRenderFn)(mach_port_t, CFStringRef, IOSurfaceRef, int);
+// 真机上按 4 个参数调 RenderDisplay('CLCD') 虽返回 0 但 surface 全黑，而老实现（k06a/UIView-FastScreenshot、
+// RecordMyScreen）都是 5 个参数：RenderDisplay(0, "LCD", surface, 0, 0)。ARM64 下多传一个 0 无副作用，
+// 所以统一按 5 参调用，并对 (port=serverPort / 0) × 显示名 逐一探测，谁真写出像素用谁。
+typedef kern_return_t (*EHCARSRenderFn)(mach_port_t, CFStringRef, IOSurfaceRef, int, int);
 typedef IOSurfaceRef (*EHCARSCaptureFn)(mach_port_t, CFStringRef, int);
 typedef mach_port_t (*EHCARSGetPortFn)(uint32_t);
 typedef mach_port_t (*EHCARSGetAnyPortFn)(void);
+typedef CFArrayRef (*EHCARSCopyDisplayListFn)(void);
 
 static BOOL gCARSInited = NO;
 static BOOL gCARSOK = NO;
 static EHCARSRenderFn gCARSRender = NULL;
 static EHCARSCaptureFn gCARSCapture = NULL;
 static mach_port_t gCARSPort = 0;
+static mach_port_t gCARSActivePort = 0;
 static IOSurfaceRef gCARSSurface = NULL;
 static CVPixelBufferRef gCARSPixelBuffer = NULL;
 static NSString *gCARSDisplay = nil;
@@ -691,6 +696,40 @@ static IOSurfaceRef eh_make_bgra_surface(size_t w, size_t h) {
     return ps;
 }
 
+/// 抽 16x16 个点统计“非黑像素”个数（r+g+b>24），用来判断 surface 里到底有没有画面
+static int eh_surface_nonblack(IOSurfaceRef s) {
+    if (!s) return 0;
+    int nonblack = 0;
+    if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) != 0) return 0;
+    size_t w = IOSurfaceGetWidth(s), h = IOSurfaceGetHeight(s), bpr = IOSurfaceGetBytesPerRow(s);
+    const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(s);
+    if (base && w > 8 && h > 8 && bpr >= w * 4) {
+        for (int gy = 0; gy < 16; gy++) {
+            for (int gx = 0; gx < 16; gx++) {
+                size_t x = (size_t)(((double)gx + 0.5) * (double)w / 16.0);
+                size_t y = (size_t)(((double)gy + 0.5) * (double)h / 16.0);
+                const uint8_t *p = base + y * bpr + x * 4;
+                if ((int)p[0] + (int)p[1] + (int)p[2] > 24) nonblack++;
+            }
+        }
+    }
+    IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+    return nonblack;
+}
+
+/// 等 surface 出现像素（写进 surface 可能是异步/下一帧才落地）。
+/// 返回耗时毫秒；超时仍全黑返回 -1。
+static int eh_wait_surface_content(IOSurfaceRef s, int maxMs) {
+    int waited = 0;
+    while (waited <= maxMs) {
+        int nb = eh_surface_nonblack(s);
+        if (nb >= 4) return waited;
+        usleep(10 * 1000);
+        waited += 10;
+    }
+    return -1;
+}
+
 static void eh_cars_init(void) {
     if (gCARSInited) return;
     gCARSInited = YES;
@@ -698,46 +737,83 @@ static void eh_cars_init(void) {
     gCARSCapture = (EHCARSCaptureFn)eh_find_symbol("CARenderServerCaptureDisplay", kEHQuartzCorePaths, 3);
     EHCARSGetPortFn getPort = (EHCARSGetPortFn)eh_find_symbol("CARenderServerGetServerPort", kEHQuartzCorePaths, 3);
     EHCARSGetAnyPortFn getAny = (EHCARSGetAnyPortFn)eh_find_symbol("CARenderServerGetPort", kEHQuartzCorePaths, 3);
+    EHCARSCopyDisplayListFn copyList = (EHCARSCopyDisplayListFn)eh_find_symbol("CARenderServerCopyDisplayList", kEHQuartzCorePaths, 3);
     if (getPort) gCARSPort = getPort(0);
     else if (getAny) gCARSPort = getAny();
-    eh_log(@"[capture] CARenderServer render=%d capture=%d port=0x%x",
-           gCARSRender != NULL, gCARSCapture != NULL, (unsigned)gCARSPort);
+    eh_log(@"[capture] CARenderServer render=%d capture=%d port=0x%x list=%d",
+           gCARSRender != NULL, gCARSCapture != NULL, (unsigned)gCARSPort, copyList != NULL);
     if (!gCARSRender && !gCARSCapture) return;
-    if (gCARSPort == 0) {
-        eh_log(@"[capture] CARenderServer 拿不到 server port（缺 com.apple.CARenderServer 权限？）");
-        return;
-    }
-    // 注意：CARenderServerCreateSnapshots 之前按 (port, CFArray, int) 调，真机直接 SIGSEGV addr=0x1，
-    // 说明签名不对，已彻底弃用，不再调用。
 
-    NSArray<NSString *> *candidates = @[@"LCD", @"CLCD", @"lcd"];
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    if (copyList) {
+        @try {
+            CFArrayRef arr = copyList();
+            if (arr) {
+                NSMutableArray<NSString *> *got = [NSMutableArray array];
+                CFIndex cnt = CFArrayGetCount(arr);
+                for (CFIndex i = 0; i < cnt && i < 8; i++) {
+                    const void *v = CFArrayGetValueAtIndex(arr, i);
+                    if (v && CFGetTypeID(v) == CFStringGetTypeID()) {
+                        [got addObject:[NSString stringWithFormat:@"%@", (__bridge NSString *)v]];
+                    }
+                }
+                CFRelease(arr);
+                eh_log(@"[capture] displayList=%@", got);
+                [names addObjectsFromArray:got];
+            }
+        } @catch (NSException *e) {
+            eh_log(@"[capture] displayList exception: %@", e.reason);
+        }
+    }
+    for (NSString *n in @[@"LCD", @"CLCD", @"lcd"]) {
+        if (![names containsObject:n]) [names addObject:n];
+    }
+
     CGRect nb = [UIScreen mainScreen].nativeBounds;
     size_t w = (size_t)nb.size.width, h = (size_t)nb.size.height;
     if (w < 16 || h < 16) { w = 1170; h = 2532; }
-    for (NSString *name in candidates) {
-        CFStringRef cf = (__bridge CFStringRef)name;
-        if (gCARSRender && !gCARSSurface) {
-            gCARSSurface = eh_make_bgra_surface(w, h);
-        }
-        if (gCARSRender && gCARSSurface) {
-            kern_return_t kr = gCARSRender(gCARSPort, cf, gCARSSurface, 0);
-            eh_log(@"[capture] RenderDisplay('%s') kr=0x%x", name.UTF8String, (unsigned)kr);
-            if (kr == KERN_SUCCESS) {
-                gCARSDisplay = name;
-                gCARSMode = 1;
-                gCARSOK = YES;
-                return;
+
+    if (gCARSRender) {
+        if (!gCARSSurface) gCARSSurface = eh_make_bgra_surface(w, h);
+        if (gCARSSurface) {
+            mach_port_t ports[2] = { gCARSPort, 0 };
+            for (int pi = 0; pi < 2; pi++) {
+                for (NSString *name in names) {
+                    kern_return_t kr = gCARSRender(ports[pi], (__bridge CFStringRef)name, gCARSSurface, 0, 0);
+                    int waited = -1;
+                    if (kr == KERN_SUCCESS) {
+                        waited = eh_wait_surface_content(gCARSSurface, 250);
+                    }
+                    eh_log(@"[capture] RenderDisplay port=0x%x '%s' kr=0x%x content=%d",
+                           (unsigned)ports[pi], name.UTF8String, (unsigned)kr, waited);
+                    if (waited >= 0) {
+                        eh_log(@"[capture] RenderDisplay 命中：port=0x%x display='%s'，像素在 %dms 后出现",
+                               (unsigned)ports[pi], name.UTF8String, waited);
+                        gCARSActivePort = ports[pi];
+                        gCARSDisplay = [name copy];
+                        gCARSMode = 1;
+                        gCARSOK = YES;
+                        return;
+                    }
+                }
             }
         }
-        if (gCARSCapture) {
-            IOSurfaceRef s = gCARSCapture(gCARSPort, cf, 0);
-            eh_log(@"[capture] CaptureDisplay('%s') -> %@", name.UTF8String, s ? @"surface" : @"nil");
+    }
+    if (gCARSCapture && gCARSPort != 0) {
+        for (NSString *name in names) {
+            IOSurfaceRef s = gCARSCapture(gCARSPort, (__bridge CFStringRef)name, 0);
+            int nb = s ? eh_surface_nonblack(s) : 0;
+            eh_log(@"[capture] CaptureDisplay('%s') -> %@ nonblack=%d", name.UTF8String, s ? @"surface" : @"nil", nb);
             if (s) {
+                if (nb >= 4) {
+                    CFRelease(s);
+                    gCARSActivePort = gCARSPort;
+                    gCARSDisplay = [name copy];
+                    gCARSMode = 2;
+                    gCARSOK = YES;
+                    return;
+                }
                 CFRelease(s);
-                gCARSDisplay = name;
-                gCARSMode = 2;
-                gCARSOK = YES;
-                return;
             }
         }
     }
@@ -816,11 +892,18 @@ static UIImage *eh_capture_carserver(void) {
     if (!gCARSOK || !gCARSDisplay) return nil;
     CFStringRef cf = (__bridge CFStringRef)gCARSDisplay;
     if (gCARSMode == 1 && gCARSRender && gCARSSurface) {
-        kern_return_t kr = gCARSRender(gCARSPort, cf, gCARSSurface, 0);
+        kern_return_t kr = gCARSRender(gCARSActivePort, cf, gCARSSurface, 0, 0);
         if (kr != KERN_SUCCESS) {
             eh_log(@"[capture] RenderDisplay failed kr=0x%x", (unsigned)kr);
             return nil;
         }
+        int waited = eh_wait_surface_content(gCARSSurface, 300);
+        if (waited < 0) {
+            // 返回 0 但 surface 仍全黑：当失败处理，别再拿黑图去 OCR 浪费一次 AI 调用
+            eh_log(@"[capture] RenderDisplay 返回成功但 300ms 内 surface 仍全黑，判定抓屏失败");
+            return nil;
+        }
+        eh_log(@"[capture] surface 有内容，等待 %dms", waited);
         eh_diag_surface(gCARSSurface, gCARSDisplay.UTF8String);
         UIImage *img = eh_image_from_surface(gCARSSurface);
         if (img) {
@@ -830,11 +913,13 @@ static UIImage *eh_capture_carserver(void) {
         return img;
     }
     if (gCARSMode == 2 && gCARSCapture) {
-        IOSurfaceRef s = gCARSCapture(gCARSPort, cf, 0);
+        IOSurfaceRef s = gCARSCapture(gCARSActivePort, cf, 0);
         if (!s) return nil;
-        UIImage *img = eh_image_from_surface(s);
+        int nb = eh_surface_nonblack(s);
+        UIImage *img = nil;
+        if (nb >= 4) img = eh_image_from_surface(s);
         CFRelease(s);
-        if (img) eh_log(@"[capture] carserver(capture) ok %@", NSStringFromCGSize(img.size));
+        if (img) eh_log(@"[capture] carserver(capture) ok %@ nonblack=%d", NSStringFromCGSize(img.size), nb);
         return img;
     }
     return nil;
