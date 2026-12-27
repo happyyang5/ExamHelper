@@ -313,7 +313,7 @@ static UIImage *eh_image_from_surface(IOSurfaceRef surface) {
     }
     if (cgFn) {
         @try {
-            CGImageRef cg = cgFn((__bridge void *)surface);
+            CGImageRef cg = cgFn((void *)surface);
             if (cg) {
                 UIImage *img = [UIImage imageWithCGImage:cg];
                 CGImageRelease(cg);
