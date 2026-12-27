@@ -41,6 +41,7 @@ targets:
       - package: ZIPFoundation
         product: ZIPFoundation
       - sdk: libsqlite3.tbd
+      - sdk: IOSurface.framework
       - sdk: Vision.framework
       - sdk: AppIntents.framework
 

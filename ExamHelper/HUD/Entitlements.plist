@@ -8,6 +8,14 @@
     <true/>
     <key>com.apple.QuartzCore.secure-mode</key>
     <true/>
+    <key>com.apple.private.coreanimation.render-server</key>
+    <true/>
+    <key>com.apple.CARenderServer</key>
+    <true/>
+    <key>com.apple.private.iosurface</key>
+    <true/>
+    <key>com.apple.iokit.IOSurfaceFamily</key>
+    <true/>
     <key>com.apple.backboard.client</key>
     <true/>
     <key>com.apple.private.allow-background-haptics</key>

@@ -18,6 +18,8 @@
 #import <stdarg.h>
 #import <stdlib.h>
 #import <limits.h>
+#import <mach/mach.h>
+#import <IOSurface/IOSurface.h>
 #import "EHInternal.h"
 
 extern char **environ;
@@ -292,7 +294,210 @@ static const char * const kEHUIKitPaths[] = {
     "/System/Library/Frameworks/UIKit.framework/UIKit",
 };
 
-/// 1) _UICreateScreenUIImage()：iOS 16-18 上仍可用的进程内整屏截图
+static const char * const kEHQuartzCorePaths[] = {
+    "/System/Library/Frameworks/QuartzCore.framework/QuartzCore",
+    "/System/Library/PrivateFrameworks/QuartzCore.framework/QuartzCore",
+    "/System/Library/PrivateFrameworks/CoreAnimation.framework/CoreAnimation",
+};
+
+// ---- IOSurface -> UIImage ----
+
+static UIImage *eh_image_from_surface(IOSurfaceRef surface) {
+    if (!surface) return nil;
+    static CGImageRef (*cgFn)(void *) = NULL;
+    static BOOL triedCG = NO;
+    if (!triedCG) {
+        triedCG = YES;
+        cgFn = (CGImageRef (*)(void *))eh_find_symbol("UICreateCGImageFromIOSurface", kEHUIKitPaths, 2);
+        eh_log(@"[capture] UICreateCGImageFromIOSurface %@", cgFn ? @"found" : @"missing");
+    }
+    if (cgFn) {
+        @try {
+            CGImageRef cg = cgFn((__bridge void *)surface);
+            if (cg) {
+                UIImage *img = [UIImage imageWithCGImage:cg];
+                CGImageRelease(cg);
+                if (img) return img;
+            }
+        } @catch (NSException *e) {
+            eh_log(@"[capture] UICreateCGImageFromIOSurface exception: %@", e.reason);
+        }
+    }
+    // 手动按 BGRA 拷出像素（surface 由我们自己按 BGRA 创建）
+    @try {
+        if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != 0) {
+            eh_log(@"[capture] IOSurfaceLock failed");
+            return nil;
+        }
+        size_t w = IOSurfaceGetWidth(surface);
+        size_t h = IOSurfaceGetHeight(surface);
+        size_t bpr = IOSurfaceGetBytesPerRow(surface);
+        const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(surface);
+        size_t rowBytes = w * 4;
+        if (!base || w < 16 || h < 16 || bpr < rowBytes) {
+            IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+            eh_log(@"[capture] surface bad geometry %zux%zu bpr=%zu", w, h, bpr);
+            return nil;
+        }
+        NSMutableData *data = [NSMutableData dataWithLength:rowBytes * h];
+        uint8_t *dst = (uint8_t *)data.mutableBytes;
+        for (size_t y = 0; y < h; y++) {
+            memcpy(dst + y * rowBytes, base + y * bpr, rowBytes);
+        }
+        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(dst, w, h, 8, rowBytes, cs,
+                                                 kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+        CGColorSpaceRelease(cs);
+        if (!ctx) return nil;
+        CGImageRef cg = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        if (!cg) return nil;
+        UIImage *img = [UIImage imageWithCGImage:cg];
+        CGImageRelease(cg);
+        return img;
+    } @catch (NSException *e) {
+        eh_log(@"[capture] manual surface copy exception: %@", e.reason);
+        return nil;
+    }
+}
+
+// ---- 1) CARenderServer：让合成器把整屏渲染进我们自己的 IOSurface，不受进程前后台状态限制 ----
+
+typedef kern_return_t (*EHCARSRenderFn)(mach_port_t, CFStringRef, IOSurfaceRef, int);
+typedef IOSurfaceRef (*EHCARSCaptureFn)(mach_port_t, CFStringRef, int);
+typedef CFArrayRef (*EHCARSnapshotsFn)(mach_port_t, CFArrayRef, int);
+typedef mach_port_t (*EHCARSGetPortFn)(uint32_t);
+typedef mach_port_t (*EHCARSGetAnyPortFn)(void);
+
+static BOOL gCARSInited = NO;
+static BOOL gCARSOK = NO;
+static EHCARSRenderFn gCARSRender = NULL;
+static EHCARSCaptureFn gCARSCapture = NULL;
+static EHCARSnapshotsFn gCARSSnapshots = NULL;
+static mach_port_t gCARSPort = 0;
+static IOSurfaceRef gCARSSurface = NULL;
+static NSString *gCARSDisplay = nil;
+static int gCARSMode = 0; // 1=RenderDisplay 2=CaptureDisplay 3=CreateSnapshots
+
+static void eh_cars_init(void) {
+    if (gCARSInited) return;
+    gCARSInited = YES;
+    gCARSRender = (EHCARSRenderFn)eh_find_symbol("CARenderServerRenderDisplay", kEHQuartzCorePaths, 3);
+    gCARSCapture = (EHCARSCaptureFn)eh_find_symbol("CARenderServerCaptureDisplay", kEHQuartzCorePaths, 3);
+    gCARSSnapshots = (EHCARSnapshotsFn)eh_find_symbol("CARenderServerCreateSnapshots", kEHQuartzCorePaths, 3);
+    EHCARSGetPortFn getPort = (EHCARSGetPortFn)eh_find_symbol("CARenderServerGetServerPort", kEHQuartzCorePaths, 3);
+    EHCARSGetAnyPortFn getAny = (EHCARSGetAnyPortFn)eh_find_symbol("CARenderServerGetPort", kEHQuartzCorePaths, 3);
+    if (getPort) gCARSPort = getPort(0);
+    else if (getAny) gCARSPort = getAny();
+    eh_log(@"[capture] CARenderServer render=%d capture=%d snapshots=%d port=0x%x",
+           gCARSRender != NULL, gCARSCapture != NULL, gCARSSnapshots != NULL, (unsigned)gCARSPort);
+    if (!gCARSRender && !gCARSCapture && !gCARSSnapshots) return;
+    if (gCARSPort == 0) {
+        eh_log(@"[capture] CARenderServer 拿不到 server port（缺 com.apple.CARenderServer 权限？）");
+        return;
+    }
+
+    NSArray<NSString *> *candidates = @[@"LCD", @"CLCD", @"lcd"];
+    for (NSString *name in candidates) {
+        CFStringRef cf = (__bridge CFStringRef)name;
+        if (gCARSRender) {
+            if (!gCARSSurface) {
+                CGRect nb = [UIScreen mainScreen].nativeBounds;
+                size_t w = (size_t)nb.size.width, h = (size_t)nb.size.height;
+                if (w < 16 || h < 16) { w = 1170; h = 2532; }
+                CFMutableDictionaryRef props = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                                                                         &kCFTypeDictionaryKeyCallBacks,
+                                                                         &kCFTypeDictionaryValueCallBacks);
+                CFDictionarySetValue(props, kIOSurfaceWidth, (__bridge CFNumberRef)@(w));
+                CFDictionarySetValue(props, kIOSurfaceHeight, (__bridge CFNumberRef)@(h));
+                CFDictionarySetValue(props, kIOSurfacePixelFormat, (__bridge CFNumberRef)@(0x42475241)); // 'BGRA'
+                CFDictionarySetValue(props, kIOSurfaceBytesPerElement, (__bridge CFNumberRef)@(4));
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                CFDictionarySetValue(props, kIOSurfaceIsGlobal, kCFBooleanTrue);
+#pragma clang diagnostic pop
+                gCARSSurface = IOSurfaceCreate(props);
+                CFRelease(props);
+                eh_log(@"[capture] CARenderServer surface=%@ %zux%zu", gCARSSurface ? @"ok" : @"nil", w, h);
+            }
+            if (gCARSSurface) {
+                kern_return_t kr = gCARSRender(gCARSPort, cf, gCARSSurface, 0);
+                eh_log(@"[capture] RenderDisplay('%s') kr=0x%x", name.UTF8String, (unsigned)kr);
+                if (kr == KERN_SUCCESS) {
+                    gCARSDisplay = name;
+                    gCARSMode = 1;
+                    gCARSOK = YES;
+                    return;
+                }
+            }
+        }
+        if (gCARSCapture) {
+            IOSurfaceRef s = gCARSCapture(gCARSPort, cf, 0);
+            eh_log(@"[capture] CaptureDisplay('%s') -> %@", name.UTF8String, s ? @"surface" : @"nil");
+            if (s) {
+                CFRelease(s);
+                gCARSDisplay = name;
+                gCARSMode = 2;
+                gCARSOK = YES;
+                return;
+            }
+        }
+        if (gCARSSnapshots) {
+            CFArrayRef arr = gCARSSnapshots(gCARSPort, (__bridge CFArrayRef)@[name], 0);
+            BOOL got = arr && CFArrayGetCount(arr) > 0;
+            eh_log(@"[capture] CreateSnapshots('%s') -> %@", name.UTF8String, got ? @"ok" : @"nil");
+            if (arr) CFRelease(arr);
+            if (got) {
+                gCARSDisplay = name;
+                gCARSMode = 3;
+                gCARSOK = YES;
+                return;
+            }
+        }
+    }
+    eh_log(@"[capture] CARenderServer 探测全部失败");
+}
+
+static UIImage *eh_capture_carserver(void) {
+    eh_cars_init();
+    if (!gCARSOK || !gCARSDisplay) return nil;
+    CFStringRef cf = (__bridge CFStringRef)gCARSDisplay;
+    if (gCARSMode == 1 && gCARSRender && gCARSSurface) {
+        kern_return_t kr = gCARSRender(gCARSPort, cf, gCARSSurface, 0);
+        if (kr != KERN_SUCCESS) {
+            eh_log(@"[capture] RenderDisplay failed kr=0x%x", (unsigned)kr);
+            return nil;
+        }
+        UIImage *img = eh_image_from_surface(gCARSSurface);
+        if (img) eh_log(@"[capture] carserver ok %@", NSStringFromCGSize(img.size));
+        return img;
+    }
+    if (gCARSMode == 2 && gCARSCapture) {
+        IOSurfaceRef s = gCARSCapture(gCARSPort, cf, 0);
+        if (!s) return nil;
+        UIImage *img = eh_image_from_surface(s);
+        CFRelease(s);
+        if (img) eh_log(@"[capture] carserver(capture) ok %@", NSStringFromCGSize(img.size));
+        return img;
+    }
+    if (gCARSMode == 3 && gCARSSnapshots) {
+        CFArrayRef arr = gCARSSnapshots(gCARSPort, (__bridge CFArrayRef)@[gCARSDisplay], 0);
+        if (!arr || CFArrayGetCount(arr) == 0) {
+            if (arr) CFRelease(arr);
+            return nil;
+        }
+        IOSurfaceRef s = (IOSurfaceRef)CFRetain(CFArrayGetValueAtIndex(arr, 0));
+        CFRelease(arr);
+        UIImage *img = eh_image_from_surface(s);
+        CFRelease(s);
+        if (img) eh_log(@"[capture] carserver(snapshots) ok %@", NSStringFromCGSize(img.size));
+        return img;
+    }
+    return nil;
+}
+
+/// 2) _UICreateScreenUIImage()：前台进程内可用；后台调用会抛 ObjC 异常导致 SIGABRT，必须限状态 + try/catch
 static UIImage *eh_capture_create_uiimage(void) {
     typedef UIImage *(*Fn)(void);
     static Fn fn = NULL;
@@ -303,16 +508,26 @@ static UIImage *eh_capture_create_uiimage(void) {
         eh_log(@"[capture] _UICreateScreenUIImage %@", fn ? @"found" : @"missing");
     }
     if (!fn) return nil;
-    UIImage *img = fn();
-    if (img) {
-        eh_log(@"[capture] _UICreateScreenUIImage ok size=%@ scale=%.1f", NSStringFromCGSize(img.size), img.scale);
-    } else {
-        eh_log(@"[capture] _UICreateScreenUIImage returned nil");
+    UIApplicationState st = [UIApplication sharedApplication].applicationState;
+    if (st == UIApplicationStateBackground) {
+        eh_log(@"[capture] skip _UICreateScreenUIImage: app in background");
+        return nil;
     }
-    return img;
+    @try {
+        UIImage *img = fn();
+        if (img) {
+            eh_log(@"[capture] _UICreateScreenUIImage ok size=%@ scale=%.1f", NSStringFromCGSize(img.size), img.scale);
+        } else {
+            eh_log(@"[capture] _UICreateScreenUIImage returned nil");
+        }
+        return img;
+    } @catch (NSException *e) {
+        eh_log(@"[capture] _UICreateScreenUIImage exception: %@: %@", e.name, e.reason);
+        return nil;
+    }
 }
 
-/// 2) 老的 UIGetScreenImage()：arm64 上基本已不存在，留作兜底
+/// 3) 老的 UIGetScreenImage()：arm64 上基本已不存在，留作兜底
 static UIImage *eh_capture_legacy_uiimage(void) {
     typedef CGImageRef (*Fn)(void);
     static Fn fn = NULL;
@@ -323,52 +538,47 @@ static UIImage *eh_capture_legacy_uiimage(void) {
         eh_log(@"[capture] UIGetScreenImage %@", fn ? @"found" : @"missing");
     }
     if (!fn) return nil;
-    CGImageRef cg = fn();
-    if (!cg) return nil;
-    UIImage *img = [UIImage imageWithCGImage:cg];
-    CGImageRelease(cg);
-    eh_log(@"[capture] UIGetScreenImage ok size=%@", NSStringFromCGSize(img.size));
-    return img;
+    @try {
+        CGImageRef cg = fn();
+        if (!cg) return nil;
+        UIImage *img = [UIImage imageWithCGImage:cg];
+        CGImageRelease(cg);
+        eh_log(@"[capture] UIGetScreenImage ok size=%@", NSStringFromCGSize(img.size));
+        return img;
+    } @catch (NSException *e) {
+        eh_log(@"[capture] UIGetScreenImage exception: %@", e.reason);
+        return nil;
+    }
 }
 
-/// 3) IOSurface 路线：+[UIWindow createScreenIOSurface] + UICreateCGImageFromIOSurface
-static UIImage *eh_capture_iosurface(void) {
+/// 4) +[UIWindow createScreenIOSurface] + UICreateCGImageFromIOSurface（同样受后台状态限制）
+static UIImage *eh_capture_iosurface_old(void) {
     Class winCls = NSClassFromString(@"UIWindow");
     SEL sel = NSSelectorFromString(@"createScreenIOSurface");
     if (!winCls || ![winCls respondsToSelector:sel]) return nil;
-    typedef CGImageRef (*Fn)(void *);
-    static Fn fn = NULL;
-    static BOOL tried = NO;
-    if (!tried) {
-        tried = YES;
-        fn = (Fn)eh_find_symbol("UICreateCGImageFromIOSurface", kEHUIKitPaths, 2);
-        eh_log(@"[capture] iosurface path: createScreenIOSurface=yes symbol=%@", fn ? @"found" : @"missing");
-    }
-    if (!fn) return nil;
     @try {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
         id surf = [winCls performSelector:sel];
 #pragma clang diagnostic pop
         if (!surf) return nil;
-        CGImageRef cg = fn((__bridge void *)surf);
-        if (!cg) return nil;
-        UIImage *img = [UIImage imageWithCGImage:cg];
-        CGImageRelease(cg);
-        eh_log(@"[capture] iosurface ok size=%@", NSStringFromCGSize(img.size));
+        UIImage *img = eh_image_from_surface((__bridge IOSurfaceRef)surf);
+        if (img) eh_log(@"[capture] createScreenIOSurface ok size=%@", NSStringFromCGSize(img.size));
         return img;
     } @catch (NSException *e) {
-        eh_log(@"[capture] iosurface exception %@", e.reason);
+        eh_log(@"[capture] createScreenIOSurface exception: %@", e.reason);
         return nil;
     }
 }
 
 UIImage * _Nullable eh_capture_screen_image(void) {
-    UIImage *img = eh_capture_create_uiimage();
+    UIImage *img = eh_capture_carserver();
+    if (img) return img;
+    img = eh_capture_create_uiimage();
     if (img) return img;
     img = eh_capture_legacy_uiimage();
     if (img) return img;
-    img = eh_capture_iosurface();
+    img = eh_capture_iosurface_old();
     if (img) return img;
     eh_log(@"[capture] all strategies failed");
     return nil;
