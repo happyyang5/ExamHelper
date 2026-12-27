@@ -12,11 +12,10 @@ struct BankView: View {
     @State private var showAlert = false
     @State private var counts = [0, 0, 0]
 
+    /// 文件选择器放行所有文件：xlsx 来自微信/QQ/iCloud 等不同来源时 UTI 常是动态类型，
+    /// 按具体类型过滤会出现「文件灰掉选不了」；选完后在 importFile 里按扩展名校验并明确提示。
     private var allowedTypes: [UTType] {
-        var types: [UTType] = [.spreadsheet, .commaSeparatedText, .plainText, .data]
-        if let x = UTType(filenameExtension: "xlsx") { types.insert(x, at: 0) }
-        if let x = UTType(filenameExtension: "xls") { types.insert(x, at: 0) }
-        return types
+        return [.item]
     }
 
     var body: some View {
@@ -158,6 +157,19 @@ struct BankView: View {
     }
 
     private func importFile(_ url: URL) {
+        let name = url.lastPathComponent
+        let ext = url.pathExtension.lowercased()
+        if ext.isEmpty {
+            alertMessage = "「\(name)」不是文件或没有扩展名。请选择 .xlsx 或 .csv 题库文件（不要选文件夹）。"
+            showAlert = true
+            return
+        }
+        if !["xlsx", "xls", "csv", "tsv", "txt"].contains(ext) {
+            alertMessage = "不支持的文件类型：.\(ext)（\(name)）。请选择 .xlsx 或 .csv 题库文件。"
+            showAlert = true
+            return
+        }
+        let fileName = name
         Task.detached(priority: .userInitiated) {
             let ok = url.startAccessingSecurityScopedResource()
             defer { if ok { url.stopAccessingSecurityScopedResource() } }
@@ -165,7 +177,7 @@ struct BankView: View {
                 let result = try QuestionImporter.importFile(url)
                 let n = QuestionDb.shared.insertAll(result.questions)
                 await MainActor.run {
-                    var msg = "识别到 \(result.questions.count) 题，新增 \(n) 题"
+                    var msg = "读取「\(fileName)」：识别到 \(result.questions.count) 题，新增 \(n) 题"
                     if !result.note.isEmpty { msg += "（\(result.note)）" }
                     self.alertMessage = msg
                     self.showAlert = true
@@ -173,7 +185,7 @@ struct BankView: View {
                 }
             } catch {
                 await MainActor.run {
-                    self.alertMessage = "导入失败：\(error.localizedDescription)"
+                    self.alertMessage = "导入失败（\(fileName)）：\(error.localizedDescription)"
                     self.showAlert = true
                 }
             }

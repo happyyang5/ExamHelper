@@ -33,8 +33,12 @@ final class XlsxReader {
     }
 
     static func parse(data: Data) throws -> XlsxReader {
-        let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("eh-\(UUID().uuidString).xlsx")
+        // 不写系统 tmp：巨魔（platform-application）下 NSTemporaryDirectory 指向的 tmp 无写权限，
+        // 统一落到 App 自己的数据目录（巨魔=共享缓存目录 / 普通=Application Support）下的 tmp 子目录
+        let scratch = URL(fileURLWithPath: AppPaths.dataDir, isDirectory: true)
+            .appendingPathComponent("tmp", isDirectory: true)
+        try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        let tmp = scratch.appendingPathComponent("eh-\(UUID().uuidString).xlsx")
         try data.write(to: tmp)
         defer { try? FileManager.default.removeItem(at: tmp) }
         let archive = try Archive(url: tmp, accessMode: .read)
