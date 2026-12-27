@@ -20,6 +20,8 @@ final class HUDViewController: UIViewController {
     private var lastSeenDate = Date()
     private var isSearching = false
     private var hideWork: DispatchWorkItem?
+    private var lastTick = CFAbsoluteTimeGetCurrent()
+    private var tickCount = 0
     private let scanQueue = DispatchQueue(label: "com.amcc.examhelper.hud.scan")
     private let dcimPath = "/var/mobile/Media/DCIM"
 
@@ -27,9 +29,22 @@ final class HUDViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .clear
         setupViews()
+        eh_log_s("[hud] HUDViewController viewDidLoad, uid=\(getuid()), screen=\(UIScreen.main.bounds)")
         lastSeenDate = Date()
         let timer = Timer(timeInterval: 0.9, repeats: true) { [weak self] _ in
-            self?.scanForScreenshot()
+            guard let self = self else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            let gap = now - self.lastTick
+            if gap > 4.0 {
+                // 定时器停摆超过 5 个周期：说明进程刚被系统挂起过，记一笔便于排查
+                eh_log_s("[hud] 定时器恢复，停摆 \(Int(gap))s（进程此前被挂起/冻结）")
+            }
+            self.lastTick = now
+            self.tickCount += 1
+            if self.tickCount % 4 == 0 {
+                eh_fix_data_ownership()
+            }
+            self.scanForScreenshot()
         }
         RunLoop.main.add(timer, forMode: .common)
         scanTimer = timer
@@ -37,13 +52,24 @@ final class HUDViewController: UIViewController {
                                                name: NSNotification.Name("EH.HUD.Tap"), object: nil)
     }
 
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        eh_log_s("[hud] HUDViewController viewDidAppear")
+    }
+
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        eh_log_s("[hud] didReceiveMemoryWarning")
+    }
+
     @objc private func onHUDTap() {
         tapSearch()
     }
 
-    /// 点悬浮球：直接抓当前屏幕识别（私有 API），失败则触发系统截屏/回退
+    /// 点悬浮球：直接抓当前屏幕识别（私有 API），失败则尝试系统截屏/最近截图
     private func tapSearch() {
         if isSearching { return }
+        eh_log_s("[hud] 球被点击，开始抓屏")
         if let img = eh_capture_screen_image() {
             startSearch(image: img)
             return
@@ -53,19 +79,23 @@ final class HUDViewController: UIViewController {
             showPanel(title: "识别中…", answer: "正在截屏 / 识别", color: .white, options: [], footer: "")
             return
         }
+        // 我刚注入的 HUD 进程可能不在系统截屏服务的白名单里，直接抓屏容易失败，
+        // 于是回退：看最近 8 秒内是否已经有用户手动截的图，没有就明确提示按物理键。
         if let recent = findNewestScreenshot(after: Date().addingTimeInterval(-8.0)),
            let data = try? Data(contentsOf: recent.0),
            let img = UIImage(data: data), img.size.width > 100 {
             lastSeenDate = recent.1
+            eh_log_s("[hud] 直接抓屏失败，改用最近的手动截图：\(recent.0.lastPathComponent)")
             startSearch(image: img)
             return
         }
+        eh_log_s("[hud] 直接抓屏失败且无最近的截图，提示手动截屏")
         hideWork?.cancel()
-        showPanel(title: "点球识别",
-                  answer: "无法直接截屏",
+        showPanel(title: "请手动截屏",
+                  answer: "直接抓屏不可用",
                   color: .systemOrange,
                   options: [],
-                  footer: "请按 电源键+音量上 截屏（悬浮球会自动识别）")
+                  footer: "请同时按 电源键 + 音量上 截屏，约 1 秒后悬浮球会自动识别并弹出答案")
     }
 
     override func viewDidLayoutSubviews() {
@@ -188,12 +218,14 @@ final class HUDViewController: UIViewController {
         isSearching = true
         ballLabel.text = "…"
         hideWork?.cancel()
+        eh_log_s("[hud] startSearch size=\(Int(image.size.width))x\(Int(image.size.height))")
         showPanel(title: "识别中…", answer: "正在 OCR / 搜题", color: .white, options: [], footer: "")
         Task {
             let result = await AppServices.shared.solve(image: image)
             await MainActor.run {
                 self.isSearching = false
                 self.ballLabel.text = "搜"
+                eh_log_s("[hud] solve done success=\(result.success) fromAi=\(result.fromAi) msg=\(result.message)")
                 self.render(result)
             }
         }

@@ -47,6 +47,35 @@ enum AppPaths {
         _ = dataDir
     }
 
+    /// 用户是否希望开启全局悬浮球（持久化意图：设置页开关写入，App 启动时据此自愈重启 HUD）
+    static var hudIntentPath: String { return dataDir + "/hud.intent" }
+    static var hudLogPath: String { return dataDir + "/hud.log" }
+
+    static var hudIntent: Bool {
+        get { return FileManager.default.fileExists(atPath: hudIntentPath) }
+        set {
+            let fm = FileManager.default
+            if newValue {
+                if !fm.fileExists(atPath: hudIntentPath) {
+                    fm.createFile(atPath: hudIntentPath, contents: Data(), attributes: nil)
+                }
+                try? fm.setAttributes([.posixPermissions: 0o666], ofItemAtPath: hudIntentPath)
+            } else {
+                try? fm.removeItem(atPath: hudIntentPath)
+            }
+        }
+    }
+
+    /// 最近一次尝试拉起 HUD 的时间（进程内），避免启动流程与设置页同时重复拉起
+    static var lastHudAttempt: Date = .distantPast
+
+    /// 读取 hud.log 最后若干行（设置页诊断展示用）
+    static func hudLogTail(_ maxLines: Int = 10) -> String {
+        guard let s = try? String(contentsOfFile: hudLogPath, encoding: .utf8) else { return "" }
+        let lines = s.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        return lines.suffix(maxLines).joined(separator: "\n")
+    }
+
     /// 巨魔 HUD 是 root 进程；它创建/写入的文件要还给 mobile(501)，主 App 才能读写
     static func fixOwnershipIfRoot(_ path: String) {
         if getuid() == 0 {

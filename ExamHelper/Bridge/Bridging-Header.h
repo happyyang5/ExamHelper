@@ -24,6 +24,11 @@ int eh_trigger_system_screenshot(void);
 /// 启动全局触摸监听：点中悬浮球时通过通知 EH.HUD.Tap 通知 HUDViewController
 void eh_start_touch_monitor(void);
 
+/// 写诊断日志到共享目录 hud.log（设置页可读）
+void eh_log_s(NSString *msg);
+/// root 进程把共享目录属主归还给 mobile(501)
+void eh_fix_data_ownership(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -19,6 +19,8 @@ struct SettingsView: View {
     @State private var providerInit = false
     @State private var hudEnabled = false
     @State private var hudMessage = ""
+    @State private var hudLog = ""
+    @State private var didAutoRestart = false
 
     var body: some View {
         NavigationStack {
@@ -73,6 +75,15 @@ struct SettingsView: View {
                         ))
                         if !hudMessage.isEmpty {
                             Text(hudMessage).font(.caption).foregroundColor(.secondary)
+                        }
+                        if !hudLog.isEmpty {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("诊断日志（最新）").font(.caption2).foregroundColor(.secondary)
+                                Text(hudLog)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                                    .textSelection(.enabled)
+                            }
                         }
                     } else {
                         Text("全局悬浮球需要巨魔（TrollStore）安装 tipa 版本；当前是普通安装，使用快捷指令/应用内搜题。")
@@ -192,29 +203,75 @@ struct SettingsView: View {
     }
 
     private func refreshHUD() {
-        hudEnabled = eh_is_hud_running() != 0
-        if AppPaths.isTrollMode {
-            hudMessage = hudEnabled ? "悬浮球运行中（root HUD）" : "未开启"
-        } else {
+        let running = eh_is_hud_running() != 0
+        hudEnabled = running
+        hudLog = AppPaths.hudLogTail(10)
+        guard AppPaths.isTrollMode else {
             hudMessage = ""
+            return
+        }
+        if running {
+            didAutoRestart = false
+            hudMessage = "悬浮球运行中（root HUD），iOS \(UIDevice.current.systemVersion)"
+            return
+        }
+        if AppPaths.hudIntent {
+            if !didAutoRestart {
+                if Date().timeIntervalSince(AppPaths.lastHudAttempt) < 6.0 {
+                    // 刚刚有启动流程在拉起了，稍后再看结果，避免并发重复拉起
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { refreshHUD() }
+                    return
+                }
+                didAutoRestart = true
+                AppPaths.lastHudAttempt = Date()
+                hudMessage = "悬浮球未在运行，正在自动重启…"
+                eh_log_s("[app] 设置页发现 HUD 不在运行，自动重启")
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let rc = eh_set_hud_enabled(1)
+                    eh_log_s("[app] 设置页自动重启 HUD rc=\(rc)")
+                    DispatchQueue.main.async {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { refreshHUD() }
+                    }
+                }
+                return
+            }
+            hudMessage = "悬浮球未在运行（已尝试自动重启，见下方日志）"
+        } else {
+            hudMessage = "未开启"
         }
     }
 
     private func setHUD(_ on: Bool) {
-        hudEnabled = on
         if on {
-            let rc = eh_set_hud_enabled(1)
-            if rc != 0 {
-                hudMessage = "启动失败（code \(rc)），请确认用巨魔 .tipa 安装"
-                hudEnabled = false
-            } else {
-                hudMessage = "正在启动悬浮球…"
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { refreshHUD() }
+            hudEnabled = true
+            AppPaths.hudIntent = true
+            AppPaths.lastHudAttempt = Date()
+            hudMessage = "正在启动悬浮球…"
+            didAutoRestart = false
+            DispatchQueue.global(qos: .userInitiated).async {
+                let rc = eh_set_hud_enabled(1)
+                DispatchQueue.main.async {
+                    if rc != 0 {
+                        hudMessage = "启动失败（code \(rc)），请确认用巨魔 .tipa 安装"
+                        hudEnabled = false
+                        AppPaths.hudIntent = false
+                    } else {
+                        hudMessage = "正在启动悬浮球…"
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { refreshHUD() }
+                    }
+                }
             }
         } else {
-            _ = eh_set_hud_enabled(0)
+            AppPaths.hudIntent = false
             hudEnabled = false
-            hudMessage = "已关闭"
+            hudMessage = "正在关闭…"
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = eh_set_hud_enabled(0)
+                DispatchQueue.main.async {
+                    hudMessage = "已关闭"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { refreshHUD() }
+                }
+            }
         }
     }
 

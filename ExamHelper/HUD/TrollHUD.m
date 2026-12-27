@@ -6,11 +6,19 @@
 #import <spawn.h>
 #import <sys/wait.h>
 #import <sys/resource.h>
+#import <sys/sysctl.h>
+#import <sys/stat.h>
+#import <fcntl.h>
 #import <unistd.h>
 #import <signal.h>
+#import <errno.h>
 #import <notify.h>
 #import <string.h>
-#include <limits.h>
+#import <time.h>
+#import <stdarg.h>
+#import <stdlib.h>
+#import <limits.h>
+#import "EHInternal.h"
 
 extern char **environ;
 
@@ -29,29 +37,169 @@ extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, v
 
 static NSString * const kEHDir = @"/var/mobile/Library/Caches/com.amcc.examhelper.ios";
 static NSString * const kEHPidPath = @"/var/mobile/Library/Caches/com.amcc.examhelper.ios/hud.pid";
+static NSString * const kEHLogPath = @"/var/mobile/Library/Caches/com.amcc.examhelper.ios/hud.log";
 
-static BOOL eh_pid_running(void) {
+// MARK: - 诊断日志
+
+static void eh_write_raw(const char *s, size_t n) {
+    int fd = open([kEHLogPath UTF8String], O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_size > 256 * 1024) {
+        ftruncate(fd, 0);
+        lseek(fd, 0, SEEK_SET);
+        const char *mark = "---- log rotated ----\n";
+        write(fd, mark, strlen(mark));
+    }
+    write(fd, s, n);
+    close(fd);
+    chmod([kEHLogPath UTF8String], 0666);
+    if (getuid() == 0) chown([kEHLogPath UTF8String], 501, 501);
+}
+
+void eh_log_s(NSString *msg) {
+    if (!msg) return;
+    time_t t = time(NULL);
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    char ts[24];
+    strftime(ts, sizeof(ts), "%m-%d %H:%M:%S", &tmv);
+    NSString *line = [NSString stringWithFormat:@"%s [%d/%d] %@\n", ts, (int)getpid(), (int)getuid(), msg];
+    NSData *d = [line dataUsingEncoding:NSUTF8StringEncoding];
+    eh_write_raw((const char *)d.bytes, d.length);
+}
+
+void eh_log(NSString *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    eh_log_s(msg);
+}
+
+static void eh_signal_handler(int sig, siginfo_t *info, void *uctx) {
+    char buf[192];
+    int n = snprintf(buf, sizeof(buf), "!!! FATAL signal=%d addr=%p pid=%d uid=%d\n",
+                     sig, info ? info->si_addr : NULL, (int)getpid(), (int)getuid());
+    int fd = open([kEHLogPath UTF8String], O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd >= 0) {
+        write(fd, buf, n);
+        close(fd);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void eh_install_crash_handlers(void) {
+    int sigs[] = { SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTRAP, SIGTERM };
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = eh_signal_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+        sigaction(sigs[i], &sa, NULL);
+    }
+}
+
+// MARK: - 属主修复
+
+void eh_fix_data_ownership(void) {
+    if (getuid() != 0) return;
+    @autoreleasepool {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSArray *names = [fm contentsOfDirectoryAtPath:kEHDir error:nil];
+        for (NSString *n in names) {
+            if ([n isEqualToString:@"hud.pid"]) continue;
+            NSString *p = [kEHDir stringByAppendingPathComponent:n];
+            BOOL isDir = NO;
+            if ([fm fileExistsAtPath:p isDirectory:&isDir] && isDir) {
+                chown(p.UTF8String, 501, 501);
+                chmod(p.UTF8String, 0755);
+            } else {
+                chown(p.UTF8String, 501, 501);
+                chmod(p.UTF8String, 0666);
+            }
+        }
+        chown(kEHDir.UTF8String, 501, 501);
+        chmod(kEHDir.UTF8String, 0755);
+    }
+}
+
+// MARK: - PID 存活判断（关键：跨 uid 的 kill(pid, 0) 会返回 EPERM，也代表活着）
+
+static pid_t eh_pid_from_file(void) {
     NSString *s = [NSString stringWithContentsOfFile:kEHPidPath encoding:NSUTF8StringEncoding error:nil];
-    if (!s) return NO;
-    pid_t pid = (pid_t)[s intValue];
+    if (!s) return -1;
+    return (pid_t)[s intValue];
+}
+
+static BOOL eh_pid_alive(pid_t pid) {
     if (pid <= 0) return NO;
-    return kill(pid, 0) == 0;
+    if (kill(pid, 0) == 0) return YES;
+    return errno == EPERM;
 }
 
 int eh_is_hud_running(void) {
-    return eh_pid_running() ? 1 : 0;
+    pid_t pid = eh_pid_from_file();
+    if (pid <= 0) return 0;
+    return eh_pid_alive(pid) ? 1 : 0;
 }
 
-void eh_exit_hud(void) {
-    NSString *s = [NSString stringWithContentsOfFile:kEHPidPath encoding:NSUTF8StringEncoding error:nil];
-    if (s) {
-        pid_t pid = (pid_t)[s intValue];
-        if (pid > 0) kill(pid, SIGKILL);
+/// 杀掉本 App 的所有 root 进程实例（-hud / 残留的 -exit），仅 root 调用有效
+static int eh_kill_other_root_instances(void) {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t len = 0;
+    if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0) return 0;
+    struct kinfo_proc *procs = (struct kinfo_proc *)malloc(len);
+    if (!procs) return 0;
+    if (sysctl(mib, 4, procs, &len, NULL, 0) != 0) {
+        free(procs);
+        return 0;
     }
-    unlink([kEHPidPath UTF8String]);
+    int n = (int)(len / sizeof(struct kinfo_proc));
+    int killed = 0;
+    pid_t me = getpid();
+    for (int i = 0; i < n; i++) {
+        struct kinfo_proc *p = &procs[i];
+        pid_t pid = p->kp_proc.p_pid;
+        if (pid <= 0 || pid == me) continue;
+        if (p->kp_eproc.e_ucred.cr_uid != 0) continue;
+        char name[32];
+        strncpy(name, p->kp_proc.p_comm, sizeof(name) - 1);
+        name[sizeof(name) - 1] = 0;
+        if (strncmp(name, "ExamHelper", 10) != 0) continue;
+        if (kill(pid, SIGKILL) == 0) {
+            killed++;
+            eh_log(@"kill root instance pid=%d", (int)pid);
+        }
+    }
+    free(procs);
+    return killed;
 }
 
-static int eh_spawn_self(NSString *arg, BOOL pgroup) {
+/// 杀掉 HUD（若自己不是 root，kill 会失败，需要先 spawn 一个 root 的 -exit 进程来做）
+void eh_exit_hud(void) {
+    pid_t pid = eh_pid_from_file();
+    BOOL killedPid = NO;
+    if (pid > 0) {
+        if (kill(pid, SIGKILL) == 0) {
+            killedPid = YES;
+        } else {
+            eh_log(@"exit_hud: kill(pid=%d) errno=%d", (int)pid, errno);
+        }
+    }
+    int k = eh_kill_other_root_instances();
+    BOOL dead = killedPid || k > 0 || pid <= 0 || !eh_pid_alive(pid) || getuid() == 0;
+    if (dead) {
+        pid_t now = eh_pid_from_file();
+        if (now == pid || now <= 0) unlink([kEHPidPath UTF8String]);
+    }
+    eh_log(@"exit_hud done: pid=%d killedPid=%d killedRoot=%d dead=%d uid=%d", (int)pid, killedPid, k, dead, (int)getuid());
+}
+
+static int eh_spawn_self(NSString *arg, BOOL pgroup, pid_t *outPid) {
+    if (outPid) *outPid = 0;
     char exePath[PATH_MAX];
     uint32_t sz = sizeof(exePath);
     if (_NSGetExecutablePath(exePath, &sz) != 0) return -1;
@@ -70,7 +218,11 @@ static int eh_spawn_self(NSString *arg, BOOL pgroup) {
     pid_t pid = 0;
     int rc = posix_spawn(&pid, exePath, NULL, &attr, (char * const *)args, environ);
     posix_spawnattr_destroy(&attr);
-    if (rc != 0) return -rc;
+    if (rc != 0) {
+        eh_log(@"posix_spawn(%@) failed rc=%d", arg, rc);
+        return -rc;
+    }
+    if (outPid) *outPid = pid;
     if (pgroup) {
         int st = 0;
         waitpid(pid, &st, WNOHANG);
@@ -78,44 +230,157 @@ static int eh_spawn_self(NSString *arg, BOOL pgroup) {
     return 0;
 }
 
+/// 等待子进程退出（最多 maxMs 毫秒）
+static void eh_wait_child(pid_t pid, int maxMs) {
+    if (pid <= 0) return;
+    for (int waited = 0; waited < maxMs; waited += 50) {
+        int st = 0;
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid || r < 0) return;
+        usleep(50 * 1000);
+    }
+}
+
 /// 返回 0 成功；非 0 表示失败（普通沙盒安装下一般返回负值）
 int eh_set_hud_enabled(int enabled) {
+    eh_log(@"set_hud_enabled(%d) caller pid=%d uid=%d", enabled, (int)getpid(), (int)getuid());
     if (!enabled) {
-        eh_spawn_self(@"-exit", NO);
-        eh_exit_hud();
+        pid_t ex = 0;
+        eh_spawn_self(@"-exit", NO, &ex);
+        eh_wait_child(ex, 2000);
+        // 兜底：如果同 uid（普通安装）能直接杀就再试一次
+        if (eh_is_hud_running()) usleep(150 * 1000);
+        eh_log(@"set_hud_enabled(0) done: running=%d", eh_is_hud_running());
         return 0;
     }
-    eh_spawn_self(@"-exit", NO);
-    usleep(120 * 1000);
-    return eh_spawn_self(@"-hud", YES);
+
+    // 先把旧实例彻底清掉再起新的：spawn 一个 root 的 -exit 进程并等它真正退出，
+    // 避免旧 -exit 迟到把新 HUD 的 pid 文件删掉、或把刚起的新 HUD 误杀。
+    pid_t ex = 0;
+    int rce = eh_spawn_self(@"-exit", NO, &ex);
+    if (rce == 0) {
+        eh_wait_child(ex, 2500);
+    } else {
+        eh_log(@"set_hud_enabled(1): spawn -exit failed rc=%d（普通安装无 root 权限）", rce);
+    }
+    // 再等一下 pid 文件消失（-exit 退出前已 unlink）
+    for (int i = 0; i < 10 && eh_is_hud_running(); i++) usleep(50 * 1000);
+
+    int rc = eh_spawn_self(@"-hud", YES, NULL);
+    eh_log(@"set_hud_enabled(1) spawn -hud rc=%d", rc);
+    return rc;
 }
 
 extern void eh_start_touch_monitor(void);
 
-UIImage * _Nullable eh_capture_screen_image(void) {
-    static void *sym = NULL;
+// MARK: - 截屏
+
+static void *eh_find_symbol(const char *name, const char * const *paths, int pathCount) {
+    void *sym = dlsym(RTLD_DEFAULT, name);
+    if (sym) return sym;
+    for (int i = 0; i < pathCount; i++) {
+        void *h = dlopen(paths[i], RTLD_LAZY);
+        if (!h) continue;
+        sym = dlsym(h, name);
+        if (sym) return sym;
+    }
+    return NULL;
+}
+
+static const char * const kEHUIKitPaths[] = {
+    "/System/Library/PrivateFrameworks/UIKitCore.framework/UIKitCore",
+    "/System/Library/Frameworks/UIKit.framework/UIKit",
+};
+
+/// 1) _UICreateScreenUIImage()：iOS 16-18 上仍可用的进程内整屏截图
+static UIImage *eh_capture_create_uiimage(void) {
+    typedef UIImage *(*Fn)(void);
+    static Fn fn = NULL;
     static BOOL tried = NO;
     if (!tried) {
         tried = YES;
-        sym = dlsym(RTLD_DEFAULT, "UIGetScreenImage");
-        if (!sym) {
-            void *h = dlopen("/System/Library/Frameworks/UIKit.framework/UIKit", RTLD_LAZY);
-            if (h) sym = dlsym(h, "UIGetScreenImage");
-        }
+        fn = (Fn)eh_find_symbol("_UICreateScreenUIImage", kEHUIKitPaths, 2);
+        eh_log(@"[capture] _UICreateScreenUIImage %@", fn ? @"found" : @"missing");
     }
-    if (!sym) return nil;
+    if (!fn) return nil;
+    UIImage *img = fn();
+    if (img) {
+        eh_log(@"[capture] _UICreateScreenUIImage ok size=%@ scale=%.1f", NSStringFromCGSize(img.size), img.scale);
+    } else {
+        eh_log(@"[capture] _UICreateScreenUIImage returned nil");
+    }
+    return img;
+}
+
+/// 2) 老的 UIGetScreenImage()：arm64 上基本已不存在，留作兜底
+static UIImage *eh_capture_legacy_uiimage(void) {
     typedef CGImageRef (*Fn)(void);
-    Fn fn = (Fn)sym;
+    static Fn fn = NULL;
+    static BOOL tried = NO;
+    if (!tried) {
+        tried = YES;
+        fn = (Fn)eh_find_symbol("UIGetScreenImage", kEHUIKitPaths, 2);
+        eh_log(@"[capture] UIGetScreenImage %@", fn ? @"found" : @"missing");
+    }
+    if (!fn) return nil;
     CGImageRef cg = fn();
     if (!cg) return nil;
     UIImage *img = [UIImage imageWithCGImage:cg];
     CGImageRelease(cg);
+    eh_log(@"[capture] UIGetScreenImage ok size=%@", NSStringFromCGSize(img.size));
     return img;
 }
 
+/// 3) IOSurface 路线：+[UIWindow createScreenIOSurface] + UICreateCGImageFromIOSurface
+static UIImage *eh_capture_iosurface(void) {
+    Class winCls = NSClassFromString(@"UIWindow");
+    SEL sel = NSSelectorFromString(@"createScreenIOSurface");
+    if (!winCls || ![winCls respondsToSelector:sel]) return nil;
+    typedef CGImageRef (*Fn)(void *);
+    static Fn fn = NULL;
+    static BOOL tried = NO;
+    if (!tried) {
+        tried = YES;
+        fn = (Fn)eh_find_symbol("UICreateCGImageFromIOSurface", kEHUIKitPaths, 2);
+        eh_log(@"[capture] iosurface path: createScreenIOSurface=yes symbol=%@", fn ? @"found" : @"missing");
+    }
+    if (!fn) return nil;
+    @try {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        id surf = [winCls performSelector:sel];
+#pragma clang diagnostic pop
+        if (!surf) return nil;
+        CGImageRef cg = fn((__bridge void *)surf);
+        if (!cg) return nil;
+        UIImage *img = [UIImage imageWithCGImage:cg];
+        CGImageRelease(cg);
+        eh_log(@"[capture] iosurface ok size=%@", NSStringFromCGSize(img.size));
+        return img;
+    } @catch (NSException *e) {
+        eh_log(@"[capture] iosurface exception %@", e.reason);
+        return nil;
+    }
+}
+
+UIImage * _Nullable eh_capture_screen_image(void) {
+    UIImage *img = eh_capture_create_uiimage();
+    if (img) return img;
+    img = eh_capture_legacy_uiimage();
+    if (img) return img;
+    img = eh_capture_iosurface();
+    if (img) return img;
+    eh_log(@"[capture] all strategies failed");
+    return nil;
+}
+
+/// SBScreenShotter 只在 SpringBoard 进程内存在，这里预期拿不到；保留仅用于诊断
 int eh_trigger_system_screenshot(void) {
     Class cls = NSClassFromString(@"SBScreenShotter");
-    if (!cls) return 0;
+    if (!cls) {
+        eh_log(@"[capture] SBScreenShotter unavailable in this process");
+        return 0;
+    }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
     SEL shSel = NSSelectorFromString(@"sharedInstance");
@@ -132,19 +397,29 @@ int eh_trigger_system_screenshot(void) {
     [inv setArgument:&flash atIndex:2];
     [inv invoke];
 #pragma clang diagnostic pop
+    eh_log(@"[capture] SBScreenShotter invoked");
     return 1;
 }
+
+// MARK: - HUD 入口
 
 void eh_run_hud_main(int argc, char *argv[]) {
     @autoreleasepool {
         [[NSFileManager defaultManager] createDirectoryAtPath:kEHDir
                                   withIntermediateDirectories:YES attributes:nil error:nil];
+        eh_install_crash_handlers();
+        eh_log(@"===== HUD main start pid=%d uid=%d iOS=%@ =====",
+               (int)getpid(), (int)getuid(), [[UIDevice currentDevice] systemVersion]);
+
         NSString *pidStr = [NSString stringWithFormat:@"%d", getpid()];
-        [pidStr writeToFile:kEHPidPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        BOOL wrotePid = [pidStr writeToFile:kEHPidPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         chown([kEHPidPath UTF8String], 501, 501);
+        chmod([kEHPidPath UTF8String], 0644);
+        eh_log(@"pid file written=%d path=%@", wrotePid, kEHPidPath);
 
         setpriority(PRIO_PROCESS, 0, -20);
-        memorystatus_control(5, getpid(), 18, NULL, 0);
+        int mrc = memorystatus_control(5, getpid(), 18, NULL, 0);
+        eh_log(@"memorystatus rc=%d", mrc);
 
         dlopen("/System/Library/PrivateFrameworks/GraphicsServices.framework/GraphicsServices", RTLD_LAZY);
         dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_LAZY);
@@ -160,6 +435,7 @@ void eh_run_hud_main(int argc, char *argv[]) {
         Class delCls = NSClassFromString(@"HUDAppDelegate");
         static id ehHudDelegate = nil;
         ehHudDelegate = delCls ? [[delCls alloc] init] : nil;
+        eh_log(@"HUDAppDelegate class=%@", delCls ? @"ok" : @"nil");
         [UIApplication.sharedApplication setDelegate:ehHudDelegate];
 
 #pragma clang diagnostic push
@@ -174,22 +450,29 @@ void eh_run_hud_main(int argc, char *argv[]) {
         GSEventInitialize(0);
         GSEventPushRunLoopMode(kCFRunLoopDefaultMode);
 
+        SEL runSel = NSSelectorFromString(@"__completeAndRunAsPlugin");
+        BOOL hasRun = [UIApplication.sharedApplication respondsToSelector:runSel];
+        eh_log(@"__completeAndRunAsPlugin %@", hasRun ? @"calling" : @"missing");
+        if (hasRun) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-        SEL runSel = NSSelectorFromString(@"__completeAndRunAsPlugin");
-        if ([UIApplication.sharedApplication respondsToSelector:runSel]) {
             [UIApplication.sharedApplication performSelector:runSel];
-        }
 #pragma clang diagnostic pop
+        }
+        eh_log(@"__completeAndRunAsPlugin returned");
 
         eh_start_touch_monitor();
+        eh_log(@"touch monitor started");
+        eh_fix_data_ownership();
 
         static int bootToken = 0;
-        notify_register_dispatch("SBSpringBoardDidLaunchNotification", &bootToken, dispatch_get_main_queue(), ^(int token) {
+        int nrc = notify_register_dispatch("SBSpringBoardDidLaunchNotification", &bootToken, dispatch_get_main_queue(), ^(int token) {
             notify_cancel(token);
+            eh_log(@"SpringBoard did launch -> exiting HUD");
             unlink([kEHPidPath UTF8String]);
             exit(0);
         });
+        eh_log(@"notify register rc=%d", nrc);
 
         CFRunLoopRun();
     }
