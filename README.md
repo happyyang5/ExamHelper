@@ -54,7 +54,7 @@ git remote add origin https://github.com/<你的用户名>/<仓库名>.git
 git push -u origin main
 ```
 
-Actions（macos-15）：
+Actions（macos-15-intel）：
 1. `brew install xcodegen ldid-procursus`
 2. `xcodegen generate`
 3. `xcodebuild -resolvePackageDependencies`
