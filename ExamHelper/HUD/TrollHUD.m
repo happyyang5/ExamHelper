@@ -8,6 +8,7 @@
 #import <sys/resource.h>
 #import <sys/sysctl.h>
 #import <sys/stat.h>
+#import <sys/utsname.h>
 #import <fcntl.h>
 #import <unistd.h>
 #import <signal.h>
@@ -1012,30 +1013,56 @@ UIImage * _Nullable eh_capture_screen_image(void) {
     return nil;
 }
 
-/// SBScreenShotter 只在 SpringBoard 进程内存在，这里预期拿不到；保留仅用于诊断
-int eh_trigger_system_screenshot(void) {
-    Class cls = NSClassFromString(@"SBScreenShotter");
-    if (!cls) {
-        eh_log(@"[capture] SBScreenShotter unavailable in this process");
-        return 0;
+// ===== 系统级截屏：注入「音量上 + 电源」组合键，让 SpringBoard 自己走系统截屏 =====
+// SBScreenShotter 只在 SpringBoard 进程里存在，我们调不到；
+// 但系统截屏的入口就是硬件组合键，用 HID 事件系统把这一下按键“按”出来即可，
+// 截图会落到 DCIM，HUD 的 DCIM 监听随后接手识别。
+typedef struct __IOHIDEventSystemClient *EHHIDClientRef;
+typedef struct __IOHIDEvent *EHHIDEventRef;
+extern EHHIDClientRef IOHIDEventSystemClientCreate(CFAllocatorRef allocator);
+extern EHHIDEventRef IOHIDEventCreateKeyboardEvent(CFAllocatorRef allocator, uint64_t timeStamp, uint32_t usagePage, uint32_t usage, Boolean down);
+extern void IOHIDEventSystemClientDispatchEvent(EHHIDClientRef client, EHHIDEventRef event);
+
+static EHHIDClientRef eh_hid_dispatch_client(void) {
+    static EHHIDClientRef c = NULL;
+    static BOOL tried = NO;
+    if (tried) return c;
+    tried = YES;
+    // 优先用 Admin 型客户端（允许向系统派发事件），拿不到再退回普通客户端
+    typedef EHHIDClientRef (*CreateWithTypeFn)(CFAllocatorRef, int, dispatch_queue_t);
+    CreateWithTypeFn f = (CreateWithTypeFn)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientCreateWithType");
+    if (f) c = f(kCFAllocatorDefault, 1, NULL);
+    eh_log(@"[sysshot] client withType=%p client=%p", f, c);
+    if (!c) c = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
+    if (!c) eh_log(@"[sysshot] 拿不到 HID 客户端");
+    return c;
+}
+
+static void eh_hid_key(EHHIDClientRef c, uint32_t usage, BOOL down) {
+    // usagePage 0x0C = Consumer：0xE9 音量上，0x30 电源键
+    EHHIDEventRef ev = IOHIDEventCreateKeyboardEvent(kCFAllocatorDefault, 0, 0x0C, usage, down);
+    if (!ev) {
+        eh_log(@"[sysshot] 创建按键事件失败 usage=0x%x down=%d", usage, (int)down);
+        return;
     }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-    SEL shSel = NSSelectorFromString(@"sharedInstance");
-    if (![cls respondsToSelector:shSel]) return 0;
-    id inst = [cls performSelector:shSel];
-    SEL saveSel = NSSelectorFromString(@"saveScreenshot:");
-    if (!inst || ![inst respondsToSelector:saveSel]) return 0;
-    NSMethodSignature *sig = [inst methodSignatureForSelector:saveSel];
-    if (!sig) return 0;
-    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-    [inv setTarget:inst];
-    [inv setSelector:saveSel];
-    BOOL flash = NO;
-    [inv setArgument:&flash atIndex:2];
-    [inv invoke];
-#pragma clang diagnostic pop
-    eh_log(@"[capture] SBScreenShotter invoked");
+    IOHIDEventSystemClientDispatchEvent(c, ev);
+    CFRelease(ev);
+}
+
+int eh_trigger_system_screenshot(void) {
+    struct utsname u;
+    NSString *model = (uname(&u) == 0) ? [NSString stringWithUTF8String:u.machine] : @"?";
+    EHHIDClientRef c = eh_hid_dispatch_client();
+    if (!c) return 0;
+    eh_log(@"[sysshot] 注入组合键 音量上+电源 model=%@", model);
+    eh_hid_key(c, 0xE9, YES);              // 音量上 按下
+    usleep(60 * 1000);
+    eh_hid_key(c, 0x30, YES);              // 电源 按下
+    usleep(110 * 1000);
+    eh_hid_key(c, 0x30, NO);               // 电源 松开
+    usleep(40 * 1000);
+    eh_hid_key(c, 0xE9, NO);               // 音量上 松开
+    eh_log(@"[sysshot] 组合键已派发（音量上↓ 60ms → 电源↓ 110ms → 电源↑ → 音量上↑）");
     return 1;
 }
 

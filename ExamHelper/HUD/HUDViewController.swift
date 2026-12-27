@@ -72,45 +72,58 @@ final class HUDViewController: UIViewController {
         tapSearch()
     }
 
-    /// 点悬浮球：直接抓当前屏幕识别（私有 API），失败则尝试系统截屏/最近截图
+    /// 点悬浮球：走系统级截屏——注入「音量上 + 电源」组合键，让 SpringBoard 自己截，
+    /// 新截图落进 DCIM 后由这里接手 OCR + 搜题；等不到再退回直接抓屏，最后才提示手动截屏。
     private func tapSearch() {
         if isSearching { return }
-        eh_log_s("[hud] 球被点击，开始抓屏")
-        if let img = eh_capture_screen_image() {
-            startSearch(image: img)
-            return
-        }
-        if eh_trigger_system_screenshot() != 0 {
-            hideWork?.cancel()
-            showPanel(title: "识别中…", answer: "正在截屏 / 识别", color: .white, options: [], footer: "")
-            return
-        }
-        // 我刚注入的 HUD 进程可能不在系统截屏服务的白名单里，直接抓屏容易失败，
-        // 于是回退：看最近 8 秒内是否已经有用户手动截的图，没有就明确提示按物理键。
-        // 查 DCIM 放到后台队列，别让主线程停摆（否则 watchdog 会误判心跳超时）。
-        eh_log_s("[hud] 直接抓屏失败，后台查找最近 8 秒的截图")
+        eh_log_s("[hud] 球被点击，触发系统截屏")
+        isSearching = true
+        ballLabel.text = "…"
+        // 先把悬浮球和答案卡片藏起来，避免被系统截进图里
+        ball.isHidden = true
+        panel.isHidden = true
         hideWork?.cancel()
-        showPanel(title: "点球识别", answer: "正在查找最近的截图…", color: .white, options: [], footer: "")
-        let since = Date().addingTimeInterval(-8.0)
+        let startTime = Date()
         scanQueue.async { [weak self] in
             guard let self = self else { return }
+            let trig = eh_trigger_system_screenshot()
             var found: (URL, Date, UIImage)? = nil
-            if let recent = self.findNewestScreenshot(after: since),
-               let data = try? Data(contentsOf: recent.0),
-               let img = UIImage(data: data), img.size.width > 100 {
-                found = (recent.0, recent.1, img)
+            if trig != 0 {
+                let deadline = Date().addingTimeInterval(6.0)
+                while Date() < deadline {
+                    if let r = self.findNewestScreenshot(after: startTime),
+                       let data = try? Data(contentsOf: r.0),
+                       let img = UIImage(data: data), img.size.width > 100 {
+                        found = (r.0, r.1, img)
+                        break
+                    }
+                    Thread.sleep(forTimeInterval: 0.15)
+                }
+                // 至少藏 1.2 秒再恢复悬浮球（系统截屏动画约 0.3~0.5 秒）
+                let elapsed = Date().timeIntervalSince(startTime)
+                if elapsed < 1.2 { Thread.sleep(forTimeInterval: 1.2 - elapsed) }
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
+                self.ball.isHidden = false
                 if let f = found {
                     self.lastSeenDate = f.1
-                    eh_log_s("[hud] 改用最近的手动截图：\(f.0.lastPathComponent)")
+                    self.isSearching = false
+                    eh_log_s("[hud] 系统截屏成功：\(f.0.lastPathComponent) \(Int(f.2.size.width))x\(Int(f.2.size.height))")
                     self.startSearch(image: f.2)
                     return
                 }
+                eh_log_s("[hud] 系统截屏未产出新图（trig=\(trig)），尝试直接抓屏")
+                if let img = eh_capture_screen_image() {
+                    self.isSearching = false
+                    self.startSearch(image: img)
+                    return
+                }
+                self.isSearching = false
+                self.ballLabel.text = "搜"
                 eh_log_s("[hud] 无最近截图，提示手动截屏")
                 self.showPanel(title: "请手动截屏",
-                               answer: "直接抓屏不可用",
+                               answer: "自动截屏未成功",
                                color: .systemOrange,
                                options: [],
                                footer: "请同时按 电源键 + 音量上 截屏，约 1 秒后悬浮球会自动识别并弹出答案")
