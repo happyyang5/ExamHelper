@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Combine
 
 struct SettingsView: View {
     @State private var providerName = ""
@@ -21,6 +22,7 @@ struct SettingsView: View {
     @State private var hudMessage = ""
     @State private var hudLog = ""
     @State private var didAutoRestart = false
+    private let hudTick = Timer.publish(every: 1.2, on: .main, in: .common).autoconnect()
 
     var body: some View {
         NavigationStack {
@@ -125,6 +127,7 @@ struct SettingsView: View {
             }
             .navigationTitle("设置")
             .onAppear { loadIfNeeded(); refreshHUD() }
+            .onReceive(hudTick) { _ in tickHUD() }
             .onChange(of: providerName) { name in
                 if !providerInit {
                     providerInit = true
@@ -202,10 +205,19 @@ struct SettingsView: View {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
+    private func tickHUD() {
+        guard AppPaths.isTrollMode else { return }
+        hudLog = AppPaths.hudLogTail(16)
+        let running = eh_is_hud_running() != 0
+        if running != hudEnabled {
+            refreshHUD()
+        }
+    }
+
     private func refreshHUD() {
         let running = eh_is_hud_running() != 0
         hudEnabled = running
-        hudLog = AppPaths.hudLogTail(10)
+        hudLog = AppPaths.hudLogTail(16)
         guard AppPaths.isTrollMode else {
             hudMessage = ""
             return
