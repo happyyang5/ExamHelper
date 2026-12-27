@@ -66,7 +66,7 @@ struct SoftButtonStyle: ButtonStyle {
     }
 }
 
-/// 挂在页面上：点击空白/开关等非输入框区域时自动收起键盘
+/// 挂在页面上：点击空白/开关等非输入框区域时自动收起键盘（不影响 TextField/TextEditor 自身点击）
 struct DismissKeyboardOnTapBackground: UIViewRepresentable {
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         weak var recognizer: UITapGestureRecognizer?

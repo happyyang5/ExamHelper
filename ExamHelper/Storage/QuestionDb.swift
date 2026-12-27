@@ -13,12 +13,10 @@ final class QuestionDb {
     let path: String
 
     init() {
-        let fm = FileManager.default
-        let dir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        path = dir.appendingPathComponent("examhelper.db").path
+        AppPaths.prepare()
+        path = AppPaths.dbPath
         if sqlite3_open(path, &db) == SQLITE_OK {
+            AppPaths.fixOwnershipIfRoot(path)
             _ = exec("CREATE TABLE IF NOT EXISTS question (" +
                 "_id INTEGER PRIMARY KEY AUTOINCREMENT, " +
                 "type INTEGER NOT NULL DEFAULT 1, " +

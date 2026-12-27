@@ -1,0 +1,293 @@
+import Foundation
+import UIKit
+
+/// 巨魔版全局悬浮 HUD：
+/// - 小悬浮球常驻（穿透点击，不影响考试 App）
+/// - 监听系统截屏目录 DCIM，发现新截图自动 OCR + 本地题库/AI 搜题
+/// - 顶部悬浮答案卡片，自动隐藏
+@objc(HUDViewController)
+final class HUDViewController: UIViewController {
+
+    private let ball = UIView()
+    private let ballLabel = UILabel()
+    private let panel = UIView()
+    private let titleLabel = UILabel()
+    private let answerLabel = UILabel()
+    private let optionsStack = UIStackView()
+    private let footerLabel = UILabel()
+
+    private var scanTimer: Timer?
+    private var lastSeenDate = Date()
+    private var isSearching = false
+    private var hideWork: DispatchWorkItem?
+    private let scanQueue = DispatchQueue(label: "com.amcc.examhelper.hud.scan")
+    private let dcimPath = "/var/mobile/Media/DCIM"
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+        setupViews()
+        lastSeenDate = Date()
+        let timer = Timer(timeInterval: 0.9, repeats: true) { [weak self] _ in
+            self?.scanForScreenshot()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        scanTimer = timer
+        NotificationCenter.default.addObserver(self, selector: #selector(onHUDTap),
+                                               name: NSNotification.Name("EH.HUD.Tap"), object: nil)
+    }
+
+    @objc private func onHUDTap() {
+        tapSearch()
+    }
+
+    /// 点悬浮球：直接抓当前屏幕识别（私有 API），失败则触发系统截屏/回退
+    private func tapSearch() {
+        if isSearching { return }
+        if let img = eh_capture_screen_image() {
+            startSearch(image: img)
+            return
+        }
+        if eh_trigger_system_screenshot() != 0 {
+            hideWork?.cancel()
+            showPanel(title: "识别中…", answer: "正在截屏 / 识别", color: .white, options: [], footer: "")
+            return
+        }
+        if let recent = findNewestScreenshot(after: Date().addingTimeInterval(-8.0)),
+           let data = try? Data(contentsOf: recent.0),
+           let img = UIImage(data: data), img.size.width > 100 {
+            lastSeenDate = recent.1
+            startSearch(image: img)
+            return
+        }
+        hideWork?.cancel()
+        showPanel(title: "点球识别",
+                  answer: "无法直接截屏",
+                  color: .systemOrange,
+                  options: [],
+                  footer: "请按 电源键+音量上 截屏（悬浮球会自动识别）")
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let w = view.bounds.width
+        let h = view.bounds.height
+        ball.frame = CGRect(x: w - 74, y: h * 0.40, width: 58, height: 58)
+        ball.layer.cornerRadius = 29
+    }
+
+    private func setupViews() {
+        // 悬浮球
+        ball.backgroundColor = UIColor(red: 0.20, green: 0.42, blue: 0.95, alpha: 0.92)
+        ball.layer.cornerRadius = 29
+        ball.layer.borderWidth = 2
+        ball.layer.borderColor = UIColor.white.withAlphaComponent(0.85).cgColor
+        ball.layer.shadowColor = UIColor.black.cgColor
+        ball.layer.shadowOpacity = 0.28
+        ball.layer.shadowRadius = 8
+        ball.layer.shadowOffset = CGSize(width: 0, height: 3)
+        ball.isUserInteractionEnabled = false
+        ballLabel.text = "搜"
+        ballLabel.textColor = .white
+        ballLabel.font = UIFont.systemFont(ofSize: 22, weight: .bold)
+        ballLabel.textAlignment = .center
+        ballLabel.frame = CGRect(x: 0, y: 0, width: 58, height: 58)
+        ball.addSubview(ballLabel)
+        view.addSubview(ball)
+
+        // 答案卡片
+        panel.backgroundColor = UIColor(white: 0.07, alpha: 0.90)
+        panel.layer.cornerRadius = 16
+        panel.layer.borderWidth = 1
+        panel.layer.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
+        panel.layer.shadowColor = UIColor.black.cgColor
+        panel.layer.shadowOpacity = 0.35
+        panel.layer.shadowRadius = 12
+        panel.layer.shadowOffset = CGSize(width: 0, height: 5)
+        panel.isHidden = true
+        panel.isUserInteractionEnabled = false
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(panel)
+
+        titleLabel.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.textColor = UIColor(white: 0.9, alpha: 0.9)
+        titleLabel.numberOfLines = 1
+
+        answerLabel.font = UIFont.systemFont(ofSize: 20, weight: .bold)
+        answerLabel.textColor = .systemGreen
+        answerLabel.numberOfLines = 0
+
+        optionsStack.axis = .vertical
+        optionsStack.spacing = 4
+        optionsStack.alignment = .fill
+
+        footerLabel.font = UIFont.systemFont(ofSize: 11)
+        footerLabel.textColor = UIColor(white: 0.8, alpha: 0.85)
+        footerLabel.numberOfLines = 2
+
+        let stack = UIStackView(arrangedSubviews: [titleLabel, answerLabel, optionsStack, footerLabel])
+        stack.axis = .vertical
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        panel.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            panel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            panel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            panel.topAnchor.constraint(equalTo: view.topAnchor, constant: 92),
+            stack.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -14),
+            stack.topAnchor.constraint(equalTo: panel.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: panel.bottomAnchor, constant: -12)
+        ])
+    }
+
+    // MARK: - 截屏监听
+
+    private func scanForScreenshot() {
+        if isSearching { return }
+        let since = lastSeenDate
+        scanQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard let found = self.findNewestScreenshot(after: since) else { return }
+            let url = found.0
+            let date = found.1
+            guard let data = try? Data(contentsOf: url), let img = UIImage(data: data), img.size.width > 100 else {
+                return
+            }
+            self.lastSeenDate = date
+            DispatchQueue.main.async { [weak self] in
+                self?.startSearch(image: img)
+            }
+        }
+    }
+
+    private func findNewestScreenshot(after since: Date) -> (URL, Date)? {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(atPath: dcimPath) else { return nil }
+        var best: (URL, Date)? = nil
+        while let rel = enumerator.nextObject() as? String {
+            let lower = rel.lowercased()
+            if !(lower.hasSuffix(".png") || lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".heic")) {
+                continue
+            }
+            let full = (dcimPath as NSString).appendingPathComponent(rel)
+            let attrs = try? fm.attributesOfItem(atPath: full)
+            guard let m = attrs?[.modificationDate] as? Date, m > since else { continue }
+            if let b = best {
+                if m > b.1 { best = (URL(fileURLWithPath: full), m) }
+            } else {
+                best = (URL(fileURLWithPath: full), m)
+            }
+        }
+        return best
+    }
+
+    private func startSearch(image: UIImage) {
+        if isSearching { return }
+        isSearching = true
+        ballLabel.text = "…"
+        hideWork?.cancel()
+        showPanel(title: "识别中…", answer: "正在 OCR / 搜题", color: .white, options: [], footer: "")
+        Task {
+            let result = await AppServices.shared.solve(image: image)
+            await MainActor.run {
+                self.isSearching = false
+                self.ballLabel.text = "搜"
+                self.render(result)
+            }
+        }
+    }
+
+    // MARK: - 渲染
+
+    private func showPanel(title: String, answer: String, color: UIColor, options: [String], footer: String) {
+        titleLabel.text = title
+        answerLabel.text = answer
+        answerLabel.textColor = color
+        footerLabel.text = footer
+        optionsStack.arrangedSubviews.forEach { v in
+            v.removeFromSuperview()
+            optionsStack.removeArrangedSubview(v)
+        }
+        for line in options {
+            let l = UILabel()
+            l.numberOfLines = 0
+            l.font = UIFont.systemFont(ofSize: 14)
+            l.textColor = .white
+            l.text = line
+            optionsStack.addArrangedSubview(l)
+        }
+        panel.isHidden = false
+        panel.alpha = 1
+    }
+
+    private func render(_ r: SearchResult) {
+        if !r.success {
+            showPanel(title: "未找到答案",
+                      answer: r.message.isEmpty ? "未识别到题目" : r.message,
+                      color: .systemOrange,
+                      options: [],
+                      footer: "先按 电源键 + 音量上 截屏，悬浮球会自动识别")
+            scheduleHide()
+            return
+        }
+        var ans = r.answerWord
+        if ans.isEmpty {
+            ans = r.finalLetters.map { String($0) }.joined(separator: " ")
+        }
+        if ans.isEmpty { ans = "—" }
+
+        let options = r.displayOptions
+        let letters = r.finalLetters
+        // 高亮正确的选项文字，这里用简单文本列表展示
+        var lines: [String] = []
+        for (i, o) in options.enumerated() {
+            let l = Question.letter(i)
+            var on = false
+            if !r.answerWord.isEmpty {
+                on = OptionAligner.sameJudgeMeaning(o, r.answerWord)
+            } else if let ch = l.first, letters.contains(ch) {
+                on = true
+            }
+            let prefix = on ? "✓ " : "   "
+            lines.append("\(prefix)\(l). \(TextUtil.ellipsis(o, 60))")
+        }
+        let title = r.fromAi ? "AI 结果（仅供参考）" : "本地题库命中"
+        let footer: String
+        if let q = r.best, !q.analysis.isEmpty {
+            footer = "解析：" + TextUtil.ellipsis(q.analysis, 70)
+        } else {
+            footer = "来源：\(r.source)"
+        }
+        showPanel(title: title,
+                  answer: "答案：\(ans)",
+                  color: r.fromAi ? .systemOrange : .systemGreen,
+                  options: lines,
+                  footer: footer)
+        scheduleHide()
+    }
+
+    private func scheduleHide() {
+        hideWork?.cancel()
+        let prefs = Prefs.shared
+        if !prefs.panelAutoClose {
+            let work = DispatchWorkItem { [weak self] in self?.hidePanel() }
+            hideWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(max(10, prefs.panelAutoCloseSec)), execute: work)
+            return
+        }
+        let sec = Double(max(3, prefs.panelAutoCloseSec))
+        let work = DispatchWorkItem { [weak self] in self?.hidePanel() }
+        hideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + sec, execute: work)
+    }
+
+    private func hidePanel() {
+        UIView.animate(withDuration: 0.25, animations: { [weak self] in
+            self?.panel.alpha = 0
+        }, completion: { [weak self] _ in
+            self?.panel.isHidden = true
+        })
+    }
+}

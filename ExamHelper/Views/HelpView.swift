@@ -18,6 +18,15 @@ struct HelpView: View {
 
                     GlassCard {
                         VStack(alignment: .leading, spacing: 8) {
+                            Text("巨魔版（TrollStore 安装 tipa）").font(.headline)
+                            Text("设置里开「开启全局悬浮球」后，右侧出现蓝色「搜」球。考试时点悬浮球自动识别当前屏幕并弹出答案卡（不挡考试页点击）；若系统私有截屏 API 不可用，会回退为按 电源键+音量上 截屏自动识别。巨魔版同时保留下面普通版的快捷指令/应用内搜题；普通签名 ipa 没有悬浮球。")
+                                .font(.subheadline).foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    GlassCard {
+                        VStack(alignment: .leading, spacing: 8) {
                             Text("① 导入题库").font(.headline)
                             Text("把 .xlsx / .csv 题库放到「文件」App，或直接点题库页右上角导入。支持表头自动识别（题干/选项A-F/答案/类型/解析），自动去重。")
                                 .font(.subheadline).foregroundColor(.secondary)

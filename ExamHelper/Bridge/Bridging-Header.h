@@ -1,0 +1,31 @@
+#ifndef ExamHelper_Bridging_Header_h
+#define ExamHelper_Bridging_Header_h
+
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/// 以 root 启动全局悬浮 HUD 进程（巨魔专用），成功返回 0
+int eh_set_hud_enabled(int enabled);
+/// 当前 HUD 进程是否在运行
+int eh_is_hud_running(void);
+/// 杀掉 HUD 进程
+void eh_exit_hud(void);
+/// HUD 模式入口（由 main.swift 在带 -hud 参数时调用）
+void eh_run_hud_main(int argc, char *argv[]);
+
+/// 尝试直接抓取当前屏幕（私有 API，失败返回 nil）
+UIImage * _Nullable eh_capture_screen_image(void);
+/// 尝试调用系统截屏（SBScreenShotter），成功返回 1
+int eh_trigger_system_screenshot(void);
+/// 启动全局触摸监听：点中悬浮球时通过通知 EH.HUD.Tap 通知 HUDViewController
+void eh_start_touch_monitor(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

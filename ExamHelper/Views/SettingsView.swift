@@ -17,6 +17,8 @@ struct SettingsView: View {
     @State private var testing = false
     @State private var loaded = false
     @State private var providerInit = false
+    @State private var hudEnabled = false
+    @State private var hudMessage = ""
 
     var body: some View {
         NavigationStack {
@@ -64,6 +66,26 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    if AppPaths.isTrollMode {
+                        Toggle("开启全局悬浮球（巨魔）", isOn: Binding(
+                            get: { hudEnabled },
+                            set: { v in setHUD(v) }
+                        ))
+                        if !hudMessage.isEmpty {
+                            Text(hudMessage).font(.caption).foregroundColor(.secondary)
+                        }
+                    } else {
+                        Text("全局悬浮球需要巨魔（TrollStore）安装 tipa 版本；当前是普通安装，使用快捷指令/应用内搜题。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                } header: {
+                    Text("巨魔全局悬浮球")
+                } footer: {
+                    Text("开启后：点悬浮球自动识别当前屏幕并弹出答案（不挡考试页面点击）；若私有截屏失败，回退为按电源+音量上截屏自动识别。")
+                }
+
+                Section {
                     Button {
                         testConnection()
                     } label: {
@@ -91,7 +113,7 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("设置")
-            .onAppear { loadIfNeeded() }
+            .onAppear { loadIfNeeded(); refreshHUD() }
             .onChange(of: providerName) { name in
                 if !providerInit {
                     providerInit = true
@@ -167,6 +189,33 @@ struct SettingsView: View {
 
     private func dismissKeyboard() {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
+    private func refreshHUD() {
+        hudEnabled = eh_is_hud_running() != 0
+        if AppPaths.isTrollMode {
+            hudMessage = hudEnabled ? "悬浮球运行中（root HUD）" : "未开启"
+        } else {
+            hudMessage = ""
+        }
+    }
+
+    private func setHUD(_ on: Bool) {
+        hudEnabled = on
+        if on {
+            let rc = eh_set_hud_enabled(1)
+            if rc != 0 {
+                hudMessage = "启动失败（code \(rc)），请确认用巨魔 .tipa 安装"
+                hudEnabled = false
+            } else {
+                hudMessage = "正在启动悬浮球…"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { refreshHUD() }
+            }
+        } else {
+            _ = eh_set_hud_enabled(0)
+            hudEnabled = false
+            hudMessage = "已关闭"
+        }
     }
 
     private func testConnection() {

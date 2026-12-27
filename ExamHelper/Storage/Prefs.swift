@@ -1,13 +1,13 @@
 import Foundation
 
-/// 全局设置（UserDefaults）。默认使用 DeepSeek 官网，不用内网 MyMin 网关。
+/// 全局设置：存 plist 文件（主 App 与巨魔 HUD root 进程共用同一份）
 final class Prefs {
-
     static let shared = Prefs()
 
-    private let d = UserDefaults.standard
+    private let lock = NSLock()
+    private var dict: [String: Any] = [:]
+    private var loadedMTime: TimeInterval = -1
 
-    // AI
     private let K_AI_BASE = "ai_base_url"
     private let K_AI_KEY = "ai_api_key"
     private let K_AI_MODEL = "ai_model"
@@ -15,15 +15,11 @@ final class Prefs {
     private let K_AI_PROVIDER = "ai_provider"
     private let K_CUSTOM_VISION_MODELS = "custom_vision_models"
     private let K_CUSTOM_TEXT_MODELS = "custom_text_models"
-
-    // 匹配 / 兜底
     private let K_THRESHOLD = "match_threshold"
     private let K_AI_FALLBACK = "ai_fallback"
     private let K_AI_VISION_FALLBACK = "ai_vision_fallback"
     private let K_AUTO_ADD_AI = "auto_add_ai"
     private let K_OCR_ENABLED = "ocr_enabled"
-
-    // 答案框
     private let K_PANEL_AUTO_CLOSE = "panel_auto_close"
     private let K_PANEL_AUTO_CLOSE_SEC = "panel_auto_close_sec"
 
@@ -34,114 +30,149 @@ final class Prefs {
     private let LEGACY_AI_MODEL = "cn:deepseek-v4.1-flash"
 
     init() {
-        migrateLegacy()
+        reload()
+        if getString(K_AI_MODEL) == LEGACY_AI_MODEL { set(K_AI_MODEL, Prefs.DEFAULT_AI_MODEL) }
+        if getString(K_AI_TEXT_MODEL) == LEGACY_AI_MODEL { set(K_AI_TEXT_MODEL, Prefs.DEFAULT_AI_TEXT_MODEL) }
     }
 
-    private func migrateLegacy() {
-        if d.string(forKey: K_AI_MODEL) == LEGACY_AI_MODEL {
-            d.set(Prefs.DEFAULT_AI_MODEL, forKey: K_AI_MODEL)
+    private func mtime() -> TimeInterval {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: AppPaths.prefsPath)
+        return (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+    }
+
+    func reload() {
+        lock.lock()
+        defer { lock.unlock() }
+        let m = mtime()
+        if m == loadedMTime { return }
+        if let d = NSDictionary(contentsOfFile: AppPaths.prefsPath) as? [String: Any] { dict = d }
+        else { dict = [:] }
+        loadedMTime = m
+    }
+
+    private func syncLocked() {
+        let m = mtime()
+        if m != loadedMTime {
+            if let d = NSDictionary(contentsOfFile: AppPaths.prefsPath) as? [String: Any] { dict = d }
+            else { dict = [:] }
+            loadedMTime = m
         }
-        if d.string(forKey: K_AI_TEXT_MODEL) == LEGACY_AI_MODEL {
-            d.set(Prefs.DEFAULT_AI_TEXT_MODEL, forKey: K_AI_TEXT_MODEL)
-        }
+    }
+
+    private func saveLocked() {
+        let ns = NSMutableDictionary()
+        for (k, v) in dict { ns[k] = v }
+        ns.write(toFile: AppPaths.prefsPath, atomically: true)
+        AppPaths.fixOwnershipIfRoot(AppPaths.prefsPath)
+        loadedMTime = mtime()
+    }
+
+    private func set(_ key: String, _ value: Any) {
+        lock.lock()
+        syncLocked()
+        dict[key] = value
+        saveLocked()
+        lock.unlock()
+    }
+
+    private func getString(_ key: String) -> String {
+        lock.lock()
+        syncLocked()
+        let v = dict[key] as? String ?? ""
+        lock.unlock()
+        return v
+    }
+
+    private func doubleVal(_ key: String, _ def: Double) -> Double {
+        lock.lock()
+        syncLocked()
+        let v: Double
+        if let d = dict[key] as? Double { v = d }
+        else if let n = dict[key] as? NSNumber { v = n.doubleValue }
+        else { v = def }
+        lock.unlock()
+        return v
+    }
+
+    private func boolVal(_ key: String, _ def: Bool) -> Bool {
+        lock.lock()
+        syncLocked()
+        let v = (dict[key] as? Bool) ?? def
+        lock.unlock()
+        return v
     }
 
     var aiBase: String {
         get {
-            let v = d.string(forKey: K_AI_BASE) ?? ""
+            let v = getString(K_AI_BASE)
             return TextUtil.isBlank(v) ? Prefs.DEFAULT_AI_BASE : v.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        set { d.set(newValue, forKey: K_AI_BASE) }
+        set { set(K_AI_BASE, newValue) }
     }
-
     var aiKey: String {
         get {
-            let v = d.string(forKey: K_AI_KEY) ?? ""
+            let v = getString(K_AI_KEY)
             return TextUtil.isBlank(v) ? "" : v.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        set { d.set(Prefs.sanitizeKey(newValue), forKey: K_AI_KEY) }
+        set { set(K_AI_KEY, Prefs.sanitizeKey(newValue)) }
     }
-
     var aiModel: String {
         get {
-            let v = d.string(forKey: K_AI_MODEL) ?? ""
+            let v = getString(K_AI_MODEL)
             return TextUtil.isBlank(v) ? Prefs.DEFAULT_AI_MODEL : v.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        set { d.set(newValue, forKey: K_AI_MODEL) }
+        set { set(K_AI_MODEL, newValue) }
     }
-
     var aiTextModel: String {
         get {
-            let v = d.string(forKey: K_AI_TEXT_MODEL) ?? ""
+            let v = getString(K_AI_TEXT_MODEL)
             return TextUtil.isBlank(v) ? Prefs.DEFAULT_AI_TEXT_MODEL : v.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        set { d.set(newValue, forKey: K_AI_TEXT_MODEL) }
+        set { set(K_AI_TEXT_MODEL, newValue) }
     }
-
     var aiProvider: String {
-        get { d.string(forKey: K_AI_PROVIDER) ?? "" }
-        set { d.set(newValue, forKey: K_AI_PROVIDER) }
+        get { getString(K_AI_PROVIDER) }
+        set { set(K_AI_PROVIDER, newValue) }
     }
-
     var customVisionModels: [String] {
-        get { Prefs.splitModels(d.string(forKey: K_CUSTOM_VISION_MODELS) ?? "") }
-        set { d.set(Prefs.joinModels(newValue), forKey: K_CUSTOM_VISION_MODELS) }
+        get { getString(K_CUSTOM_VISION_MODELS).split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } }
+        set { set(K_CUSTOM_VISION_MODELS, newValue.joined(separator: ",")) }
     }
-
     var customTextModels: [String] {
-        get { Prefs.splitModels(d.string(forKey: K_CUSTOM_TEXT_MODELS) ?? "") }
-        set { d.set(Prefs.joinModels(newValue), forKey: K_CUSTOM_TEXT_MODELS) }
+        get { getString(K_CUSTOM_TEXT_MODELS).split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } }
+        set { set(K_CUSTOM_TEXT_MODELS, newValue.joined(separator: ",")) }
     }
-
     var threshold: Double {
-        get {
-            if d.object(forKey: K_THRESHOLD) == nil { return 0.55 }
-            let v = d.double(forKey: K_THRESHOLD)
-            return min(0.95, max(0.2, v))
-        }
-        set { d.set(min(0.95, max(0.2, newValue)), forKey: K_THRESHOLD) }
+        get { min(0.95, max(0.2, doubleVal(K_THRESHOLD, 0.55))) }
+        set { set(K_THRESHOLD, min(0.95, max(0.2, newValue))) }
     }
-
     var aiFallback: Bool {
-        get { d.object(forKey: K_AI_FALLBACK) == nil ? true : d.bool(forKey: K_AI_FALLBACK) }
-        set { d.set(newValue, forKey: K_AI_FALLBACK) }
+        get { boolVal(K_AI_FALLBACK, true) }
+        set { set(K_AI_FALLBACK, newValue) }
     }
-
     var aiVisionFallback: Bool {
-        get { d.object(forKey: K_AI_VISION_FALLBACK) == nil ? true : d.bool(forKey: K_AI_VISION_FALLBACK) }
-        set { d.set(newValue, forKey: K_AI_VISION_FALLBACK) }
+        get { boolVal(K_AI_VISION_FALLBACK, true) }
+        set { set(K_AI_VISION_FALLBACK, newValue) }
     }
-
     var autoAddAi: Bool {
-        get { d.object(forKey: K_AUTO_ADD_AI) == nil ? true : d.bool(forKey: K_AUTO_ADD_AI) }
-        set { d.set(newValue, forKey: K_AUTO_ADD_AI) }
+        get { boolVal(K_AUTO_ADD_AI, true) }
+        set { set(K_AUTO_ADD_AI, newValue) }
     }
-
     var ocrEnabled: Bool {
-        get { d.object(forKey: K_OCR_ENABLED) == nil ? true : d.bool(forKey: K_OCR_ENABLED) }
-        set { d.set(newValue, forKey: K_OCR_ENABLED) }
+        get { boolVal(K_OCR_ENABLED, true) }
+        set { set(K_OCR_ENABLED, newValue) }
     }
-
     var panelAutoClose: Bool {
-        get { d.object(forKey: K_PANEL_AUTO_CLOSE) == nil ? true : d.bool(forKey: K_PANEL_AUTO_CLOSE) }
-        set { d.set(newValue, forKey: K_PANEL_AUTO_CLOSE) }
+        get { boolVal(K_PANEL_AUTO_CLOSE, true) }
+        set { set(K_PANEL_AUTO_CLOSE, newValue) }
     }
-
     var panelAutoCloseSec: Int {
         get {
-            let v = d.object(forKey: K_PANEL_AUTO_CLOSE_SEC) == nil ? Prefs.DEFAULT_PANEL_CLOSE_SEC : d.integer(forKey: K_PANEL_AUTO_CLOSE_SEC)
+            let v = Int(doubleVal(K_PANEL_AUTO_CLOSE_SEC, Double(Prefs.DEFAULT_PANEL_CLOSE_SEC)))
             if v < 1 { return Prefs.DEFAULT_PANEL_CLOSE_SEC }
             return min(300, v)
         }
-        set { d.set(min(300, max(1, newValue)), forKey: K_PANEL_AUTO_CLOSE_SEC) }
-    }
-
-    private static func splitModels(_ v: String) -> [String] {
-        return v.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-    }
-
-    private static func joinModels(_ list: [String]) -> String {
-        return list.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: ",")
+        set { set(K_PANEL_AUTO_CLOSE_SEC, min(300, max(1, newValue))) }
     }
 
     static func sanitizeKey(_ raw: String?) -> String {
