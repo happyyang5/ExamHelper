@@ -39,6 +39,7 @@ enum QuestionExtractor {
             res.options = block.options
             res.hasOptions = !res.options.isEmpty
             res.type = detectType(stemLines, optLabels: block.labels, judgeOptions: block.judgeOptions)
+            if res.type == 0 { res.type = standaloneType(QuestionLocator.splitLines(raw)) }
             return res
         }
 
@@ -51,7 +52,30 @@ enum QuestionExtractor {
         }
         res.stem = parts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         res.type = detectType(stemLines, optLabels: nil, judgeOptions: false)
+        if res.type == 0 { res.type = standaloneType(QuestionLocator.splitLines(raw)) }
         return res
+    }
+
+    /// 整行就是一个题型标记（OCR 把题型单独放一行，如「多选」「判断题」），
+    /// 它不在题干行里，detectType 看不到，这里整篇扫一遍兜底。
+    static func standaloneType(_ lines: [String]) -> Int {
+        for l in lines {
+            let s = TextUtil.stripSpace(l).replacingOccurrences(of: "（", with: "")
+                .replacingOccurrences(of: "）", with: "")
+                .replacingOccurrences(of: "(", with: "").replacingOccurrences(of: ")", with: "")
+                .replacingOccurrences(of: "【", with: "").replacingOccurrences(of: "】", with: "")
+            if s == "多选" || s == "多选题" || s == "双选" || s == "双选题"
+                || s == "不定项" || s == "不定项选择" || s == "不定项选择题" {
+                return Question.TYPE_MULTI
+            }
+            if s == "单选" || s == "单选题" {
+                return Question.TYPE_SINGLE
+            }
+            if s == "判断" || s == "判断题" {
+                return Question.TYPE_JUDGE
+            }
+        }
+        return 0
     }
 
     /// 从题干行里判定题型：0=未知 1=单选 2=多选 3=判断
@@ -85,7 +109,7 @@ enum QuestionExtractor {
         s = RegexUtil.replaceAll(s, TYPE_MARK, "").trimmingCharacters(in: .whitespacesAndNewlines)
         s = RegexUtil.replaceAll(s, TYPE_MARK_TAIL, "").trimmingCharacters(in: .whitespacesAndNewlines)
         s = RegexUtil.replaceAll(s, SCORE_TAIL, "").trimmingCharacters(in: .whitespacesAndNewlines)
-        s = RegexUtil.replaceAll(s, "[（(]\\s*[）)]\\s*$", "").trimmingCharacters(in: .whitespacesAndNewlines)
+        s = RegexUtil.replaceAll(s, "[（(]\\s*[）)]\\s*[。\\.]?\\s*$", "").trimmingCharacters(in: .whitespacesAndNewlines)
         s = RegexUtil.replaceAll(s, "[（(]\\s*正确\\s*[）)]\\s*$", "").trimmingCharacters(in: .whitespacesAndNewlines)
         s = TextUtil.unifyMultiTypeMark(s)
         return s

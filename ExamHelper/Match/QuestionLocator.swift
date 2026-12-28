@@ -38,7 +38,8 @@ enum QuestionLocator {
         "首页", "课程", "题库", "设置", "帮助", "举报", "客服", "返回", "关闭",
         "确定", "取消", "保存", "复制", "翻译", "朗读", "跟读", "纠音", "播放",
         "暂停", "查看答案", "显示答案", "已做题", "立即开通", "开通会员", "开通",
-        "考试答题", "字体", "会员", "权益"
+        "考试答题", "字体", "会员", "权益", "全选", "编辑", "AI深度", "AI 深度",
+        "斩题", "背题", "答题", "提交答案"
     ]
 
     static let NOISE_EXACT = [
@@ -82,23 +83,76 @@ enum QuestionLocator {
         let b = QuestionBlock()
         if lines.isEmpty { return b }
 
-        // 1) 找选项块：优先字母块，没有再找「正确/错误」判断块
+        // 1) 找选项块：优先字母块，其次「正确/错误」判断块，最后是无字母选项（OCR 丢了 A/B/C/D）
         let start = findLetterBlock(lines, b)
-        if start < 0 {
-            let expanded = splitJudgeLine(lines)
-            let jStart = findJudgeBlock(expanded, b)
-            if jStart < 0 { return b }
+        if start >= 0 {
+            if b.labels.count < 2 { return b }
+            b.stemLines = collectStem(lines, start)
+            b.valid = !b.stemLines.isEmpty && !b.options.isEmpty
+            return b
+        }
+
+        let expanded = splitJudgeLine(lines)
+        let jStart = findJudgeBlock(expanded, b)
+        if jStart >= 0 {
             if b.labels.count < 2 { return b }
             b.stemLines = collectStem(expanded, jStart)
             b.valid = !b.stemLines.isEmpty && !b.options.isEmpty
             return b
         }
-        if b.labels.count < 2 { return b }
 
-        // 2) 题干 = 选项块上方的行
-        b.stemLines = collectStem(lines, start)
+        // 3) 兜底：题干后面跟 2~8 行短选项（题目 App 的选项用单选圈，OCR 常把字母丢掉）
+        return locatePlain(lines, b)
+    }
+
+    /// 无字母选项块：题干行 + 紧跟的若干短行。
+    /// 例：OCR 出来是「中国移动“三全”服务架构指的是（）。/ 全时 / 全域 / 全心 / 全能」，
+    /// 字母 A/B/C/D 被单选圈吃掉了，就按顺序补成 A~D。
+    static func locatePlain(_ lines: [String], _ b: QuestionBlock) -> QuestionBlock {
+        var bestStemIdx = -1
+        var bestOptions: [String] = []
+
+        for i in 0..<lines.count {
+            let t = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
+            if isJunk(t) || !looksLikeStem(t) { continue }
+            if QuestionExtractor.optionLabel(t) != nil || bareLetter(t) != nil { continue }
+
+            var opts: [String] = []
+            var j = i + 1
+            while j < lines.count && opts.count < 8 {
+                let c = lines[j].trimmingCharacters(in: .whitespacesAndNewlines)
+                if c.isEmpty { break }
+                if isJunk(c) { break }
+                if QuestionExtractor.optionLabel(c) != nil || bareLetter(c) != nil { break }
+                if looksLikeStem(c) { break }
+                guard looksLikePlainOption(c) else { break }
+                opts.append(c)
+                j += 1
+            }
+            if opts.count >= 2 && opts.count > bestOptions.count {
+                bestOptions = opts
+                bestStemIdx = i
+            }
+        }
+
+        guard bestStemIdx >= 0 else { return b }
+        b.stemLines = collectStem(lines, bestStemIdx + 1)
+        b.options = bestOptions
+        b.labels = (0..<bestOptions.count).map { Question.letter($0) }
         b.valid = !b.stemLines.isEmpty && !b.options.isEmpty
         return b
+    }
+
+    /// 一行能不能当「无字母选项」：短、不是问句/句子、不是 UI 文案或数字进度
+    static func looksLikePlainOption(_ line: String) -> Bool {
+        let s = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty || s.count > 30 { return false }
+        if s.contains("？") || s.contains("?") || s.contains("。") { return false }
+        if s.hasSuffix("：") || s.hasSuffix(":") { return false }
+        if s.hasSuffix("，") || s.hasSuffix(",") { return false }
+        if RegexUtil.fullMatch(s, "[0-9\\s./%:+-]+") { return false }
+        if isJunk(s) { return false }
+        return true
     }
 
     // MARK: - 判断题「正确 错误」并排在同一行时拆行
@@ -370,6 +424,8 @@ enum QuestionLocator {
         if RegexUtil.fullMatch(s, NUM_PREFIX_LINE) { return true }
         if s.contains("？") || s.contains("?") { return true }
         if s.contains("。") { return true }
+        // 「……是（）/（ ）」这种填空式题干，哪怕很短、没有提示词也算题干
+        if RegexUtil.containsMatch(s, "[（(]\\s*[）)]\\s*[。\\.?？]?\\s*$") { return true }
         for k in STEM_HINTS where s.contains(k) { return true }
         return s.count >= 15
     }
@@ -409,7 +465,8 @@ enum QuestionLocator {
             "关注公众号", "加微信", "客服微信", "点击咨询", "领取福利",
             "新人专享", "首单", "折扣", "折后", "低至", "起售",
             "会员权益", "开通会员", "会员中心", "一键激活", "立即开通",
-            "请凭本人", "请先登录", "精编题库", "超值权益"
+            "请凭本人", "请先登录", "精编题库", "超值权益",
+            "斩题", "背题", "笞题", "AI深度", "AI 深度", "全选"
         ]
         for k in hardAd where s.contains(k) { return true }
         if RegexUtil.fullMatch(s, ".*[￥¥$]\\s*\\d+(\\.\\d+)?.*") { return true }
