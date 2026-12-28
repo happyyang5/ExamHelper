@@ -854,8 +854,8 @@ static void eh_probe_render_display(void) {
         eh_log(@"[probe] CARenderServerRenderDisplay %@", fn ? @"found" : @"missing");
         if (!fn) return;
 
-        CGRect nb = [UIScreen mainScreen].nativeBounds;
-        int w = (int)(nb.size.width + 0.5), h = (int)(nb.size.height + 0.5);
+        CGRect nBounds = [UIScreen mainScreen].nativeBounds;
+        int w = (int)(nBounds.size.width + 0.5), h = (int)(nBounds.size.height + 0.5);
         if (w < 16 || h < 16) { w = 828; h = 1792; } // UIScreen 没就绪时按 XR 兜底
         int bpe = 4;
         int bpr = (bpe * w + 63) & ~63;
@@ -888,21 +888,21 @@ static void eh_probe_render_display(void) {
         // 不锁 surface：渲染服务要往里写
         fn(0, CFSTR("LCD"), surf, 0, 0);
 
-        int nb = -1, total = 0;
+        int nonblack = -1, total = 0;
         double avg = 0;
         if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) == 0) {
             const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(surf);
             size_t rb = IOSurfaceGetBytesPerRow(surf);
             size_t rw = IOSurfaceGetWidth(surf), rh = IOSurfaceGetHeight(surf);
             if (base && rb >= rw * 4 && rw >= 64 && rh >= 64) {
-                nb = 0;
+                nonblack = 0;
                 long long sum = 0;
                 for (int gy = 0; gy < 64; gy++) {
                     const uint8_t *row = base + (size_t)((uint64_t)gy * rh / 64) * rb;
                     for (int gx = 0; gx < 64; gx++) {
                         const uint8_t *p = row + (size_t)((uint64_t)gx * rw / 64) * 4;
                         int v = p[0] + p[1] + p[2];
-                        if (v > 24) nb++;
+                        if (v > 24) nonblack++;
                         sum += v;
                         total++;
                     }
@@ -911,18 +911,18 @@ static void eh_probe_render_display(void) {
             }
             IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
         }
-        eh_log(@"[probe] RenderDisplay(0,'LCD') 采样 nonblack=%d/%d avgRGBsum=%.1f", nb, total, avg);
-        if (nb >= 200) {
+        eh_log(@"[probe] RenderDisplay(0,'LCD') 采样 nonblack=%d/%d avgRGBsum=%.1f", nonblack, total, avg);
+        if (nonblack >= 200) {
             UIImage *img = eh_image_from_surface(surf);
             if (img) {
                 eh_log(@"[probe] surface -> image %@", NSStringFromCGSize(img.size));
                 eh_diag_save_capture(img);
-                eh_log(@"[probe] ★ 静默截屏有画面（nonblack=%d），确认后下版切到它", nb);
+                eh_log(@"[probe] ★ 静默截屏有画面（nonblack=%d），确认后下版切到它", nonblack);
             } else {
                 eh_log(@"[probe] 画面非黑但 surface -> image 失败");
             }
-        } else if (nb >= 0) {
-            eh_log(@"[probe] ✗ 仍然全黑（nonblack=%d）", nb);
+        } else if (nonblack >= 0) {
+            eh_log(@"[probe] ✗ 仍然全黑（nonblack=%d）", nonblack);
         } else {
             eh_log(@"[probe] ✗ surface 读不出来");
         }
