@@ -1,6 +1,7 @@
 import SwiftUI
 import PhotosUI
 import UIKit
+import Combine
 
 struct SearchView: View {
     @State private var inputText = ""
@@ -88,6 +89,10 @@ struct SearchView: View {
             }
             .navigationTitle("悬浮搜题助手")
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("EH.SearchRequest"))) { _ in
+                consumePending()
+            }
+            .onAppear { consumePending() }
             .onChange(of: pickerItem) { item in
                 guard let item = item else { return }
                 Task {
@@ -99,6 +104,14 @@ struct SearchView: View {
                 }
             }
         }
+    }
+
+    /// 取走外部 URL 传进来的题目文字：填进输入框并自动搜题（正在搜上一条时只填不搜，避免丢请求）
+    private func consumePending() {
+        guard let t = PendingSearch.shared.take() else { return }
+        inputText = t
+        if busy { return }
+        runText(t)
     }
 
     private func runText(_ text: String) {
