@@ -795,6 +795,141 @@ UIImage * _Nullable eh_capture_screen_image(void) {
     return nil;
 }
 
+// ===== 2.1.9 探针：补齐 QuartzCore 权限后再测一次 CARenderServerRenderDisplay =====
+// 依据 TrollVNC（jailbreak 长期在用的 src/ScreenCapturer.mm）：IOSurface 用 32 位 BGRA(0x42475241) + sRGB，
+// 直接 CARenderServerRenderDisplay(0, "LCD", surface, 0, 0)，**渲染期间不能锁 surface（会挡住服务端写入）**。
+// 我们 2.1.3 的旧探测没带 com.apple.QuartzCore.global-capture，且可能在渲染时加了锁，两条都可能是黑图原因。
+// 本版只加权限、只记录结果，不动点球路径（仍是 HID 组合键）；确认有效再切换。
+
+static const char * const kEHSecurityPaths[] = {
+    "/System/Library/Frameworks/Security.framework/Security",
+};
+
+typedef void (*EHCARSDisplayFn)(kern_return_t, CFStringRef, IOSurfaceRef, int, int);
+
+static void eh_probe_entitlements(void) {
+    typedef const void *(*EHSecCreateFn)(CFAllocatorRef);
+    typedef CFTypeRef (*EHSecCopyFn)(const void *, CFStringRef, CFErrorRef *);
+    EHSecCreateFn mk = (EHSecCreateFn)eh_find_symbol("SecTaskCreateFromSelf", kEHSecurityPaths, 1);
+    EHSecCopyFn cp = (EHSecCopyFn)eh_find_symbol("SecTaskCopyValueForEntitlement", kEHSecurityPaths, 1);
+    if (!mk || !cp) {
+        eh_log(@"[probe] SecTask 符号缺失 create=%s copy=%s", mk ? "ok" : "nil", cp ? "ok" : "nil");
+        return;
+    }
+    const void *task = mk(kCFAllocatorDefault);
+    if (!task) {
+        eh_log(@"[probe] SecTaskCreateFromSelf -> null");
+        return;
+    }
+    NSArray<NSString *> *keys = @[@"com.apple.QuartzCore.global-capture",
+                                  @"com.apple.QuartzCore.secure-capture",
+                                  @"com.apple.QuartzCore.system-layers",
+                                  @"com.apple.private.IOSurface.protected-access"];
+    NSMutableString *s = [NSMutableString string];
+    for (NSString *k in keys) {
+        CFTypeRef v = cp(task, (__bridge CFStringRef)k, NULL);
+        NSString *shortK = [k stringByReplacingOccurrencesOfString:@"com.apple." withString:@""];
+        [s appendFormat:@" %@=%@", shortK, v ? @"YES" : @"NO"];
+        if (v) CFRelease(v);
+    }
+    CFRelease((CFTypeRef)task);
+    eh_log(@"[probe] entitlements:%@", s);
+}
+
+static void eh_probe_render_display(void) {
+    // 一次只探一次；若探针本身把 HUD 搞崩，10 分钟内不再重试，避免 watchdog 拉起后又撞上探针
+    NSString *stamp = [kEHDir stringByAppendingPathComponent:@"probe_render.stamp"];
+    struct stat pst;
+    time_t now = time(NULL);
+    if (stat(stamp.UTF8String, &pst) == 0 && now - pst.st_mtime >= 0 && now - pst.st_mtime < 600) {
+        eh_log(@"[probe] skip（%lds 前刚探过）", (long)(now - pst.st_mtime));
+        return;
+    }
+    [[NSString stringWithFormat:@"%ld", (long)now] writeToFile:stamp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+    @autoreleasepool {
+        eh_probe_entitlements();
+
+        EHCARSDisplayFn fn = (EHCARSDisplayFn)eh_find_symbol("CARenderServerRenderDisplay", kEHQuartzCorePaths, 3);
+        eh_log(@"[probe] CARenderServerRenderDisplay %@", fn ? @"found" : @"missing");
+        if (!fn) return;
+
+        CGRect nb = [UIScreen mainScreen].nativeBounds;
+        int w = (int)(nb.size.width + 0.5), h = (int)(nb.size.height + 0.5);
+        if (w < 16 || h < 16) { w = 828; h = 1792; } // UIScreen 没就绪时按 XR 兜底
+        int bpe = 4;
+        int bpr = (bpe * w + 63) & ~63;
+        size_t alloc = (size_t)bpr * (size_t)h;
+
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        NSData *csData = nil;
+        if (cs) {
+            CFPropertyListRef pl = CGColorSpaceCopyPropertyList(cs);
+            if (pl) csData = CFBridgingRelease(pl);
+            CGColorSpaceRelease(cs);
+        }
+        NSMutableDictionary *props = [@{
+            (id)kIOSurfaceWidth: @(w),
+            (id)kIOSurfaceHeight: @(h),
+            (id)kIOSurfaceBytesPerElement: @(bpe),
+            (id)kIOSurfaceBytesPerRow: @(bpr),
+            (id)kIOSurfaceAllocSize: @(alloc),
+            (id)kIOSurfacePixelFormat: @((uint32_t)0x42475241), // 'BGRA'，与 TrollVNC 相同
+        } mutableCopy];
+        if (csData) props[@"IOSurfaceColorSpace"] = csData;
+
+        IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        eh_log(@"[probe] IOSurfaceCreate %p %dx%d bpr=%d alloc=%zu", surf, w, h, bpr, alloc);
+        if (!surf) {
+            eh_log(@"[probe] ✗ IOSurfaceCreate failed");
+            return;
+        }
+
+        // 不锁 surface：渲染服务要往里写
+        fn(0, CFSTR("LCD"), surf, 0, 0);
+
+        int nb = -1, total = 0;
+        double avg = 0;
+        if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) == 0) {
+            const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(surf);
+            size_t rb = IOSurfaceGetBytesPerRow(surf);
+            size_t rw = IOSurfaceGetWidth(surf), rh = IOSurfaceGetHeight(surf);
+            if (base && rb >= rw * 4 && rw >= 64 && rh >= 64) {
+                nb = 0;
+                long long sum = 0;
+                for (int gy = 0; gy < 64; gy++) {
+                    const uint8_t *row = base + (size_t)((uint64_t)gy * rh / 64) * rb;
+                    for (int gx = 0; gx < 64; gx++) {
+                        const uint8_t *p = row + (size_t)((uint64_t)gx * rw / 64) * 4;
+                        int v = p[0] + p[1] + p[2];
+                        if (v > 24) nb++;
+                        sum += v;
+                        total++;
+                    }
+                }
+                avg = total ? (double)sum / (double)total : 0.0;
+            }
+            IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+        }
+        eh_log(@"[probe] RenderDisplay(0,'LCD') 采样 nonblack=%d/%d avgRGBsum=%.1f", nb, total, avg);
+        if (nb >= 200) {
+            UIImage *img = eh_image_from_surface(surf);
+            if (img) {
+                eh_log(@"[probe] surface -> image %@", NSStringFromCGSize(img.size));
+                eh_diag_save_capture(img);
+                eh_log(@"[probe] ★ 静默截屏有画面（nonblack=%d），确认后下版切到它", nb);
+            } else {
+                eh_log(@"[probe] 画面非黑但 surface -> image 失败");
+            }
+        } else if (nb >= 0) {
+            eh_log(@"[probe] ✗ 仍然全黑（nonblack=%d）", nb);
+        } else {
+            eh_log(@"[probe] ✗ surface 读不出来");
+        }
+        CFRelease(surf);
+    }
+}
+
 // ===== 系统级截屏：注入「音量上 + 电源」组合键，让 SpringBoard 自己走系统截屏 =====
 // 2.1.4 真机实测：只调 IOHIDEventCreateKeyboardEvent(5 参) + DispatchEvent 没有反应（DCIM 无新图），
 // 也不锁屏 —— 说明事件根本没被 SpringBoard 当按键收下。
@@ -946,6 +1081,12 @@ void eh_run_hud_main(int argc, char *argv[]) {
             exit(0);
         });
         eh_log(@"notify register rc=%d", nrc);
+
+        // 2.1.9 探针：启动 3.5s 后在主队列试一次静默截屏，结果只进 hud.log，不影响点球路径
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            eh_probe_render_display();
+        });
 
         CFRunLoopRun();
     }
