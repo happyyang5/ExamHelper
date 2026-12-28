@@ -53,7 +53,10 @@ final class HUDViewController: UIViewController {
         }
         RunLoop.main.add(timer, forMode: .common)
         scanTimer = timer
-        // 预热 HID 派发客户端：首次 IOHIDEventSystemClientCreate 实测要 5~8 秒，放后台提前建好，点球时秒发
+        // 静默截屏准备（主线程读屏幕尺寸/取符号），再在 tapQueue 上预热一次渲染服务（结果丢弃）
+        eh_silent_prepare()
+        tapQueue.asyncAfter(deadline: .now() + 1.0) { _ = eh_silent_screen_image() }
+        // 回退用的 HID 派发客户端同样提前建好：首次 IOHIDEventSystemClientCreate 实测要 5~8 秒
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { eh_sysshot_warmup() }
         NotificationCenter.default.addObserver(self, selector: #selector(onHUDTap),
                                                name: NSNotification.Name("EH.HUD.Tap"), object: nil)
@@ -75,65 +78,105 @@ final class HUDViewController: UIViewController {
         tapSearch()
     }
 
-    /// 点悬浮球：走系统级截屏——注入「音量上 + 电源」组合键，让 SpringBoard 自己截，
-    /// 新截图落进 DCIM 后由这里接手 OCR + 搜题；等不到再退回直接抓屏，最后才提示手动截屏。
+    /// 点悬浮球：优先静默截屏（CARenderServerRenderDisplay 直接抓整屏，不产生相册文件、无快门声、无动画）；
+    /// 静默失败才回退到注入「音量上 + 电源」组合键让 SpringBoard 截屏、等 DCIM 新图。
     private func tapSearch() {
         if isSearching { return }
-        eh_log_s("[hud] 球被点击，触发系统截屏")
+        eh_log_s("[hud] 球被点击，静默截屏")
         isSearching = true
         ballLabel.text = "…"
-        // 先把悬浮球和答案卡片藏起来，避免被系统截进图里
+        // 悬浮球和答案卡片也是合成进屏幕的，截屏前必须藏起来；
+        // 等 0.18 秒让 CoreAnimation 提交隐藏并刷新一帧，再让渲染服务取图
         ball.isHidden = true
         panel.isHidden = true
         hideWork?.cancel()
-        // 独立队列：DCIM 扫描在 scanQueue 上，不能挡住点球触发的按键注入
-        tapQueue.async { [weak self] in
+        // 独立队列：DCIM 扫描在 scanQueue 上，不能挡住这里的截屏/按键注入
+        tapQueue.asyncAfter(deadline: .now() + 0.18) { [weak self] in
             guard let self = self else { return }
-            let trig = eh_trigger_system_screenshot()
-            // 计时从“组合键派发完之后”开始：首次创建 HID 客户端可能耗时数秒，
-            // 2.1.5 首点失败就是因为 startTime 在派发前记、6 秒窗口在按键发出前就过期了
-            let startTime = Date()
-            var found: (URL, Date, UIImage)? = nil
-            if trig != 0 {
-                let deadline = Date().addingTimeInterval(6.0)
-                while Date() < deadline {
-                    if let r = self.findNewestScreenshot(after: startTime),
-                       let data = try? Data(contentsOf: r.0),
-                       let img = UIImage(data: data), img.size.width > 100 {
-                        found = (r.0, r.1, img)
-                        break
-                    }
-                    Thread.sleep(forTimeInterval: 0.12)
-                }
-                // 至少藏 1.2 秒再恢复悬浮球（系统截屏动画约 0.3~0.5 秒）
-                let elapsed = Date().timeIntervalSince(startTime)
-                if elapsed < 1.2 { Thread.sleep(forTimeInterval: 1.2 - elapsed) }
-            }
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                self.ball.isHidden = false
-                if let f = found {
-                    self.lastSeenDate = f.1
-                    self.isSearching = false
-                    eh_log_s("[hud] 系统截屏成功：\(f.0.lastPathComponent) \(Int(f.2.size.width))x\(Int(f.2.size.height))")
-                    self.startSearch(image: f.2)
-                    return
-                }
-                eh_log_s("[hud] 系统截屏未产出新图（trig=\(trig)），尝试直接抓屏")
-                if let img = eh_capture_screen_image() {
+            if let img = eh_silent_screen_image(), img.size.width > 100 {
+                eh_log_s("[hud] 静默截屏成功 \(Int(img.size.width))x\(Int(img.size.height))")
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.ball.isHidden = false
                     self.isSearching = false
                     self.startSearch(image: img)
-                    return
                 }
-                self.isSearching = false
-                self.ballLabel.text = "搜"
-                eh_log_s("[hud] 无最近截图，提示手动截屏")
-                self.showPanel(title: "请手动截屏",
-                               answer: "自动截屏未成功",
-                               color: .systemOrange,
-                               options: [],
-                               footer: "请同时按 电源键 + 音量上 截屏，约 1 秒后悬浮球会自动识别并弹出答案")
+                return
             }
+            self.fallbackSystemScreenshot()
+        }
+    }
+
+    /// 回退路径：注入「音量上 + 电源」组合键，等 DCIM 出现新截图后接手 OCR + 搜题
+    private func fallbackSystemScreenshot() {
+        eh_log_s("[hud] 静默截屏失败，回退系统组合键")
+        let trig = eh_trigger_system_screenshot()
+        // 计时从“组合键派发完之后”开始：首次创建 HID 客户端可能耗时数秒，
+        // 2.1.5 首点失败就是因为 startTime 在派发前记、6 秒窗口在按键发出前就过期了
+        let startTime = Date()
+        var found: (URL, Date, UIImage)? = nil
+        if trig != 0 {
+            let deadline = Date().addingTimeInterval(6.0)
+            while Date() < deadline {
+                if let r = self.findNewestScreenshot(after: startTime),
+                   let data = try? Data(contentsOf: r.0),
+                   let img = UIImage(data: data), img.size.width > 100 {
+                    found = (r.0, r.1, img)
+                    break
+                }
+                Thread.sleep(forTimeInterval: 0.12)
+            }
+            // 至少藏 1.2 秒再恢复悬浮球（系统截屏动画约 0.3~0.5 秒）
+            let elapsed = Date().timeIntervalSince(startTime)
+            if elapsed < 1.2 { Thread.sleep(forTimeInterval: 1.2 - elapsed) }
+        }
+        if let f = found {
+            lastSeenDate = f.1
+            deleteShotIfNeeded(f.0)
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.ball.isHidden = false
+            if let f = found {
+                self.isSearching = false
+                eh_log_s("[hud] 系统截屏成功：\(f.0.lastPathComponent) \(Int(f.2.size.width))x\(Int(f.2.size.height))")
+                self.startSearch(image: f.2)
+                return
+            }
+            eh_log_s("[hud] 系统截屏未产出新图（trig=\(trig)），尝试直接抓屏")
+            if let img = eh_capture_screen_image() {
+                self.isSearching = false
+                self.startSearch(image: img)
+                return
+            }
+            self.isSearching = false
+            self.ballLabel.text = "搜"
+            eh_log_s("[hud] 无最近截图，提示手动截屏")
+            self.showPanel(title: "请手动截屏",
+                           answer: "自动截屏未成功",
+                           color: .systemOrange,
+                           options: [],
+                           footer: "请同时按 电源键 + 音量上 截屏，约 1 秒后悬浮球会自动识别并弹出答案")
+        }
+    }
+
+    /// 设置里「自动删除搜题截图」开着时，把这次搜题用到的相册截图删掉（连同 .AAE 编辑附属文件）
+    private func deleteShotIfNeeded(_ url: URL) {
+        guard Prefs.shared.autoDeleteShot else { return }
+        let fm = FileManager.default
+        let name = url.lastPathComponent
+        do {
+            try fm.removeItem(at: url)
+            let dir = url.deletingLastPathComponent()
+            let prefix = name + "."
+            if let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for u in items where u.lastPathComponent.hasPrefix(prefix) {
+                    try? fm.removeItem(at: u)
+                }
+            }
+            eh_log_s("[hud] 已删除搜题截图 \(name)")
+        } catch {
+            eh_log_s("[hud] 删除截图失败 \(name)：\(error.localizedDescription)")
         }
     }
 
@@ -225,6 +268,7 @@ final class HUDViewController: UIViewController {
                 return
             }
             self.lastSeenDate = date
+            self.deleteShotIfNeeded(url)
             DispatchQueue.main.async { [weak self] in
                 self?.startSearch(image: img)
             }

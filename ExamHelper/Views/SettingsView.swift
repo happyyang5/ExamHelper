@@ -14,6 +14,7 @@ struct SettingsView: View {
     @State private var ocrEnabled = true
     @State private var panelAutoClose = true
     @State private var panelCloseSec = 3
+    @State private var autoDeleteShot = true
     @State private var message = ""
     @State private var testing = false
     @State private var loaded = false
@@ -81,6 +82,14 @@ struct SettingsView: View {
                     if panelAutoClose {
                         Stepper("自动关闭：\(panelCloseSec) 秒", value: $panelCloseSec, in: 1...300)
                     }
+                }
+
+                Section {
+                    Toggle("自动删除搜题截图", isOn: $autoDeleteShot)
+                } header: {
+                    Text("截屏")
+                } footer: {
+                    Text("默认开启：搜题用到的相册截图（静默截屏失败回退系统截屏，或手动按 电源+音量上 触发）识别完立即删除，不在相册里堆积。正常走内置静默截屏时不会生成截图文件。")
                 }
 
                 Section {
@@ -158,6 +167,7 @@ struct SettingsView: View {
             .onReceive(hudTick) { _ in tickHUD() }
             .onChange(of: panelAutoClose) { _ in savePanelPrefsNow() }
             .onChange(of: panelCloseSec) { _ in savePanelPrefsNow() }
+            .onChange(of: autoDeleteShot) { _ in savePanelPrefsNow() }
             .onChange(of: providerName) { name in
                 if !providerInit {
                     providerInit = true
@@ -189,6 +199,7 @@ struct SettingsView: View {
         let p = Prefs.shared
         p.panelAutoClose = panelAutoClose
         p.panelAutoCloseSec = panelCloseSec
+        p.autoDeleteShot = autoDeleteShot
     }
 
     private func loadIfNeeded() {
@@ -205,6 +216,7 @@ struct SettingsView: View {
         ocrEnabled = p.ocrEnabled
         panelAutoClose = p.panelAutoClose
         panelCloseSec = p.panelAutoCloseSec
+        autoDeleteShot = p.autoDeleteShot
         loaded = true
         providerInit = false
     }
@@ -236,6 +248,7 @@ struct SettingsView: View {
         p.ocrEnabled = ocrEnabled
         p.panelAutoClose = panelAutoClose
         p.panelAutoCloseSec = panelCloseSec
+        p.autoDeleteShot = autoDeleteShot
         p.customVisionModels = AiModelCatalog.addCustom(current: p.customVisionModels, name: visionModel)
         p.customTextModels = AiModelCatalog.addCustom(current: p.customTextModels, name: visionModel)
     }

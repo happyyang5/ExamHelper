@@ -25,6 +25,10 @@ void eh_write_heartbeat(void);
 
 /// 尝试直接抓取当前屏幕（私有 API，失败返回 nil）
 UIImage * _Nullable eh_capture_screen_image(void);
+/// 静默截屏准备（主线程调用）：缓存屏幕尺寸 + 解析 RenderDisplay 符号
+void eh_silent_prepare(void);
+/// 静默截屏：CARenderServerRenderDisplay 直接抓整屏，不产生相册截图；失败返回 nil
+UIImage * _Nullable eh_silent_screen_image(void);
 /// 尝试调用系统截屏（SBScreenShotter），成功返回 1
 int eh_trigger_system_screenshot(void);
 void eh_sysshot_warmup(void);

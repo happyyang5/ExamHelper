@@ -22,6 +22,7 @@ final class Prefs {
     private let K_OCR_ENABLED = "ocr_enabled"
     private let K_PANEL_AUTO_CLOSE = "panel_auto_close"
     private let K_PANEL_AUTO_CLOSE_SEC = "panel_auto_close_sec"
+    private let K_AUTO_DELETE_SHOT = "auto_delete_shot"
 
     static let DEFAULT_AI_BASE = "https://api.deepseek.com/v1"
     static let DEFAULT_AI_MODEL = "deepseek-flash"
@@ -173,6 +174,12 @@ final class Prefs {
             return min(300, v)
         }
         set { set(K_PANEL_AUTO_CLOSE_SEC, min(300, max(1, newValue))) }
+    }
+
+    /// 搜题用到的相册截图识别完即删除（默认开；正常走静默截屏不会产生文件，只在回退系统截屏/手动截屏时生效）
+    var autoDeleteShot: Bool {
+        get { boolVal(K_AUTO_DELETE_SHOT, true) }
+        set { set(K_AUTO_DELETE_SHOT, newValue) }
     }
 
     static func sanitizeKey(_ raw: String?) -> String {
